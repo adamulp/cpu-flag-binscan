@@ -71,6 +71,13 @@ DEFAULT_ISA_MNEMONICS: dict[str, dict[str, object]] = {
     "avx512f": {"runtime_fallback": True, "mnemonics": ["vpternlog\\w*", "vpmovm2\\w*", "vpmov\\w*2m", "kmov\\w*", "kortest\\w*"]},
 }
 
+DEFAULT_BUNDLE_TAGS: list[dict[str, object]] = [
+    {"name": "Bun standalone bundle", "sections": [".bun", ".bun_builtins", "bun"], "strings": ["bun:", "__bun"]},
+    {"name": "JavaScriptCore / WTF runtime", "sections": ["jsc", "wtf"], "strings": ["JavaScriptCore"]},
+    {"name": "V8 runtime", "sections": ["v8"], "strings": ["v8::Isolate"]},
+    {"name": "Node.js / libuv runtime", "sections": [], "strings": ["node_version", "libuv"]},
+]
+
 DEFAULT_THREADS = min(4, os.cpu_count() or 1)
 _STDERR_LOCK = threading.Lock()
 
@@ -190,6 +197,50 @@ def parse_exec_ranges(gdb_text: str) -> list[tuple[int, int, str]]:
     return exec_ranges
 
 
+def load_bundle_tags(path: str | None) -> list[dict[str, object]]:
+    if not path or not os.path.isfile(path):
+        return DEFAULT_BUNDLE_TAGS
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, dict) and isinstance(data.get("bundles"), list):
+        return [item for item in data["bundles"] if isinstance(item, dict)]
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    return DEFAULT_BUNDLE_TAGS
+
+
+def detect_bundle_type(binary_path: str, section_names: list[str], bundle_tags_path: str | None = None) -> str:
+    rules = load_bundle_tags(bundle_tags_path)
+    sec_lower = [s.lower() for s in section_names]
+    matched: list[str] = []
+    strings_loaded = False
+    sample_strings = ""
+
+    for rule in rules:
+        name = str(rule.get("name", "")).strip()
+        if not name:
+            continue
+        sec_patterns = [str(p).lower() for p in rule.get("sections", []) if str(p).strip()]
+        str_patterns = [str(p).lower() for p in rule.get("strings", []) if str(p).strip()]
+
+        sec_hit = any(pat in sec for pat in sec_patterns for sec in sec_lower)
+        str_hit = False
+        if not sec_hit and str_patterns:
+            if not strings_loaded:
+                strings_proc = subprocess.run(
+                    ["strings", "-n", "6", binary_path], capture_output=True, text=True, check=False
+                )
+                sample_strings = strings_proc.stdout[:300000].lower()
+                strings_loaded = True
+            str_hit = any(pat in sample_strings for pat in str_patterns)
+
+        if sec_hit or str_hit:
+            matched.append(name)
+
+    return ", ".join(matched) if matched else "Standard ELF / native runtime (no specialized bundle tag detected)"
+
+
+def load_isa_mnemonics(path: str | None, arch: str = "x86_64") -> dict[str, tuple[bool, list[re.Pattern[str]]]]:
     raw_map: dict[str, dict[str, object]] = DEFAULT_ISA_MNEMONICS
     if path and os.path.isfile(path):
         with open(path, encoding="utf-8") as f:
@@ -269,9 +320,10 @@ def inspect_binary_metadata(
     isa_mnemonics_path: str | None = None,
     baseline_path: str | None = None,
     exclude_path: str | None = None,
+    bundle_tags_path: str | None = None,
 ) -> list[str]:
     """
-    Summarize debug symbol availability, bundle/runtime indicators from ELF sections,
+    Summarize debug symbol availability, bundle/runtime indicators from ELF sections/JSON rules,
     and ISA flag classification around the fault PC (if available).
     """
     lines: list[str] = ["=== Binary & CPU Feature Diagnostics ==="]
@@ -300,25 +352,7 @@ def inspect_binary_metadata(
         sym_status = "Absent (stripped/no DWARF .debug* sections or .symtab; addr2line/function names will be '??')"
     lines.append(f"  - Debug & symbol info: {sym_status}")
 
-    # 2. Bundle / runtime detection
-    bundle_tags: list[str] = []
-    sec_set = set(section_names)
-    if any(s.startswith(".bun") or "bun" in s for s in sec_set):
-        bundle_tags.append("Bun standalone bundle (.bun / .bun_builtins sections)")
-    if any("jsc" in s or "wtf" in s for s in sec_set):
-        bundle_tags.append("JavaScriptCore / WTF runtime sections")
-    if any("v8" in s for s in sec_set):
-        bundle_tags.append("V8 runtime sections")
-    if not bundle_tags:
-        strings_proc = subprocess.run(
-            ["strings", "-n", "8", binary_path], capture_output=True, text=True, check=False
-        )
-        sample_strings = strings_proc.stdout[:200000].lower()
-        if "bun:" in sample_strings or "__bun" in sample_strings:
-            bundle_tags.append("Bun runtime strings detected")
-        elif "node_version" in sample_strings or "libuv" in sample_strings:
-            bundle_tags.append("Node.js / libuv runtime strings detected")
-    bundle_desc = ", ".join(bundle_tags) if bundle_tags else "Standard ELF / native runtime (no specialized bundle tag detected)"
+    bundle_desc = detect_bundle_type(binary_path, section_names, bundle_tags_path=bundle_tags_path)
     lines.append(f"  - Runtime / bundle type: {bundle_desc}")
 
     # 3. ISA mnemonic & baseline support check around fault_pc
@@ -764,6 +798,7 @@ def run_scan(
     isa_mnemonics_path: str | None = None,
     baseline_path: str | None = None,
     exclude_path: str | None = None,
+    bundle_tags_path: str | None = None,
 ) -> str:
     if not os.path.isfile(binary_path):
         raise FileNotFoundError(f"Binary not found: {binary_path}")
@@ -805,6 +840,7 @@ def run_scan(
                     isa_mnemonics_path=isa_mnemonics_path,
                     baseline_path=baseline_path,
                     exclude_path=exclude_path,
+                    bundle_tags_path=bundle_tags_path,
                 )
             )
 
@@ -987,6 +1023,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to baseline exclusion JSON (e.g. baseline-exclude-x86_64.json)",
     )
+    parser.add_argument(
+        "--bundle-tags-json",
+        default=None,
+        help="Path to bundle_tags JSON defining runtime/bundle section and string signatures",
+    )
     return parser
 
 
@@ -1017,6 +1058,7 @@ def main() -> None:
             isa_mnemonics_path=args.isa_mnemonics,
             baseline_path=args.baseline_json,
             exclude_path=args.exclude_json,
+            bundle_tags_path=args.bundle_tags_json,
         )
     except Exception as exc:
         sys.stderr.write(f"Error: {exc}\n")
