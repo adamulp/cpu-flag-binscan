@@ -18,6 +18,7 @@ DEFAULT_CHUNK_SIZE = 0x40000
 DEFAULT_WORKERS = min(4, os.cpu_count() or 1)
 DEFAULT_OUT_DIR = "./cpu_scans"
 DEFAULT_LOG_DIR = "./cpu_scan_logs"
+DEFAULT_GLOBAL_SUMMARY = "./cpu_scan_summary.log"
 
 ARCH_ALIASES = {
     "x86_64": "x86_64",
@@ -69,15 +70,18 @@ def detect_host_cpu() -> tuple[str, set[str]]:
     return arch, flags
 
 
-def build_dynamic_pattern(
+def load_isa_entries(
     isa_file: str,
     arch_override: str | None = None,
     include_fallbacks: bool = False,
     extra_ignore_flags: set[str] | None = None,
-) -> tuple[re.Pattern[str] | None, str, list[str], list[str]]:
+) -> tuple[str, dict[str, re.Pattern[str]], list[str], list[str]]:
     """
-    Load ISA dictionary and compile a regex for instructions NOT supported by the host CPU.
-    Returns: (compiled_pattern, resolved_arch, target_missing_flags, skipped_fallback_flags)
+    Load ISA dictionary and return:
+      - resolved_arch
+      - dict mapping each active flag name -> compiled regex pattern
+      - list of missing flags being scanned
+      - list of runtime-fallback flags skipped
     """
     if not os.path.isfile(isa_file):
         raise FileNotFoundError(f"ISA dictionary not found: {isa_file}")
@@ -99,14 +103,13 @@ def build_dynamic_pattern(
 
     missing_flags: list[str] = []
     skipped_fallbacks: list[str] = []
-    mnemonics: list[str] = []
+    flag_patterns: dict[str, re.Pattern[str]] = {}
 
     for flag_name, spec in arch_entries.items():
         flag_key = flag_name.lower()
         if flag_key in supported_flags or flag_key in ignore_set:
             continue
 
-        # Support either {"mnemonics": [...], "runtime_fallback": bool} or a plain list
         if isinstance(spec, list):
             has_fallback = False
             flag_mnemonics = spec
@@ -120,16 +123,21 @@ def build_dynamic_pattern(
             skipped_fallbacks.append(flag_key)
             continue
 
+        clean_mnemonics = [m for m in flag_mnemonics if m]
+        if not clean_mnemonics:
+            continue
+
         missing_flags.append(flag_key)
-        mnemonics.extend(flag_mnemonics)
+        flag_patterns[flag_key] = re.compile(r"\b(" + "|".join(clean_mnemonics) + r")\b")
 
-    # Deduplicate while preserving order
-    unique_mnemonics = list(dict.fromkeys(m for m in mnemonics if m))
-    if not unique_mnemonics:
-        return None, arch, missing_flags, skipped_fallbacks
+    return arch, flag_patterns, missing_flags, skipped_fallbacks
 
-    pattern = re.compile(r"\b(" + "|".join(unique_mnemonics) + r")\b")
-    return pattern, arch, missing_flags, skipped_fallbacks
+
+def build_combined_pattern(flag_patterns: dict[str, re.Pattern[str]]) -> re.Pattern[str] | None:
+    if not flag_patterns:
+        return None
+    parts = [pat.pattern for pat in flag_patterns.values()]
+    return re.compile("|".join(f"(?:{p})" for p in parts))
 
 
 def parse_size(value: str) -> int:
@@ -252,7 +260,7 @@ def ensure_log_header(
             f.write(f"# Bounds source: {source_desc}\n")
             f.write(f"# Range: 0x{start_addr:x} - 0x{end_addr:x}\n")
             f.write(f"# Resumed from: 0x{resume_addr:x}\n")
-            f.write("# Format: [addr=0x<hex>] <objdump line>\n\n")
+            f.write("# Format: [addr=0x<hex>] [flags=<f1,f2>] <objdump line>\n\n")
     else:
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(f"\n# --- Resumed scan at 0x{resume_addr:x} for {binary_path} ---\n")
@@ -270,7 +278,11 @@ def print_progress(current: int, start: int, end: int, matches: int) -> None:
 
 
 def scan_chunk(
-    binary_path: str, chunk_start: int, chunk_end: int, mnemonic_pattern: re.Pattern[str]
+    binary_path: str,
+    chunk_start: int,
+    chunk_end: int,
+    combined_pattern: re.Pattern[str],
+    flag_patterns: dict[str, re.Pattern[str]],
 ) -> list[str]:
     proc = subprocess.run(
         [
@@ -290,15 +302,20 @@ def scan_chunk(
             continue
         insn_addr = int(m_addr.group(1), 16)
         rest = m_addr.group(3)
-        if mnemonic_pattern.search(rest):
-            hits.append(f"[addr=0x{insn_addr:x}] {line}\n")
+        if combined_pattern.search(rest):
+            matched_flags = sorted(
+                flag for flag, pat in flag_patterns.items() if pat.search(rest)
+            )
+            flags_tag = ",".join(matched_flags)
+            hits.append(f"[addr=0x{insn_addr:x}] [flags={flags_tag}] {line}\n")
     return hits
 
 
 def scan_binary(
     binary_path: str,
     log_path: str,
-    mnemonic_pattern: re.Pattern[str],
+    combined_pattern: re.Pattern[str],
+    flag_patterns: dict[str, re.Pattern[str]],
     arch: str,
     missing_flags: list[str],
     skipped_fallbacks: list[str],
@@ -348,10 +365,9 @@ def scan_binary(
     try:
         with open(log_path, "a", encoding="utf-8") as log_f:
             future_to_chunk = {
-                executor.submit(scan_chunk, binary_path, c_start, c_end, mnemonic_pattern): (
-                    c_start,
-                    c_end,
-                )
+                executor.submit(
+                    scan_chunk, binary_path, c_start, c_end, combined_pattern, flag_patterns
+                ): (c_start, c_end)
                 for c_start, c_end in chunks
             }
             for fut in as_completed(future_to_chunk):
@@ -384,6 +400,110 @@ def scan_binary(
     return not interrupted, matches
 
 
+def extract_flags_from_log(
+    log_path: str, flag_patterns: dict[str, re.Pattern[str]]
+) -> tuple[str | None, set[str]]:
+    """
+    Parse a raw scan log file and return (binary_path, set_of_incompatible_instruction_sets).
+    Supports both '[flags=...]' tags and fallback regex matching on objdump lines.
+    """
+    binary_path: str | None = None
+    found_flags: set[str] = set()
+
+    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+        for raw_line in f:
+            line = raw_line.rstrip("\r\n")
+            if line.startswith("# Binary:"):
+                binary_path = line.split(":", 1)[1].strip()
+                continue
+            if line.startswith("#") or not line.strip():
+                continue
+
+            m_tag = re.search(r"\[flags=([^\]]+)\]", line)
+            if m_tag:
+                for tok in m_tag.group(1).split(","):
+                    flag = tok.strip()
+                    if flag:
+                        found_flags.add(flag)
+                continue
+
+            # Fallback for older logs without [flags=...]
+            m_addr = ADDR_LINE_RE.search(line)
+            insn_text = m_addr.group(3) if m_addr else line
+            for flag, pat in flag_patterns.items():
+                if pat.search(insn_text):
+                    found_flags.add(flag)
+
+    return binary_path, found_flags
+
+
+def format_rel_path(binary_path: str | None, base_dir: str | None) -> str:
+    if not binary_path:
+        return "<unknown>"
+    if base_dir:
+        try:
+            return os.path.relpath(binary_path, start=base_dir)
+        except ValueError:
+            pass
+    if binary_path.startswith("./"):
+        return binary_path[2:]
+    return binary_path
+
+
+def write_global_summary_log(
+    global_log_path: str,
+    log_files: list[str],
+    flag_patterns: dict[str, re.Pattern[str]],
+    base_dir: str | None = None,
+) -> tuple[list[str], list[tuple[str, str, list[str]]]]:
+    """
+    Scan raw output logs, compute deduplicated lexicographical incompatible instruction sets
+    globally and per binary file, and overwrite global_log_path.
+    Returns (global_sorted_sets, [(rel_path, filename, sorted_sets), ...]).
+    """
+    global_sets: set[str] = set()
+    per_binary: list[tuple[str, str, list[str]]] = []
+
+    for log_path in sorted(log_files):
+        if not os.path.isfile(log_path):
+            continue
+        bin_path, bin_flags = extract_flags_from_log(log_path, flag_patterns)
+        global_sets.update(bin_flags)
+        rel_path = format_rel_path(bin_path, base_dir)
+        file_name = os.path.basename(bin_path) if bin_path else os.path.basename(log_path)
+        sorted_bin_flags = sorted(bin_flags)
+        per_binary.append((rel_path, file_name, sorted_bin_flags))
+
+    sorted_global_sets = sorted(global_sets)
+
+    parent = os.path.dirname(os.path.abspath(global_log_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    with open(global_log_path, "w", encoding="utf-8") as gf:
+        gf.write("=== GLOBAL INCOMPATIBLE INSTRUCTION SETS ===\n")
+        gf.write(" ".join(sorted_global_sets) + "\n\n")
+        gf.write("=== PER-BINARY BREAKDOWN ===\n")
+        for rel_path, file_name, flags_list in per_binary:
+            sets_str = " ".join(flags_list)
+            gf.write(f"Path: {rel_path} | File: {file_name} | Sets: {sets_str}\n")
+
+    return sorted_global_sets, per_binary
+
+
+def collect_log_files(log_dir: str | None, explicit_log_file: str | None) -> list[str]:
+    files: list[str] = []
+    if explicit_log_file and os.path.isfile(explicit_log_file):
+        files.append(explicit_log_file)
+    if log_dir and os.path.isdir(log_dir):
+        for entry in sorted(os.listdir(log_dir)):
+            full = os.path.join(log_dir, entry)
+            if os.path.isfile(full) and entry.endswith(".log"):
+                if full not in files:
+                    files.append(full)
+    return files
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Dynamically detect unsupported CPU ISA flags via lscpu and scan ELF binaries."
@@ -409,6 +529,17 @@ def build_parser() -> argparse.ArgumentParser:
         dest="out_dir",
         default=DEFAULT_OUT_DIR,
         help=f"Directory for per-binary summary files in directory mode (default: {DEFAULT_OUT_DIR})",
+    )
+    parser.add_argument(
+        "--global-log",
+        dest="global_log",
+        default=DEFAULT_GLOBAL_SUMMARY,
+        help=f"Path to overwrite with the global deduplicated instruction-set summary (default: {DEFAULT_GLOBAL_SUMMARY})",
+    )
+    parser.add_argument(
+        "--summarize-only",
+        action="store_true",
+        help="Skip binary scanning and regenerate --global-log from existing raw scan logs",
     )
     parser.add_argument(
         "-i",
@@ -466,7 +597,7 @@ def main() -> None:
 
     extra_ignore = {tok.strip() for tok in args.ignore_flags.split(",") if tok.strip()}
     try:
-        mnemonic_pattern, arch, missing_flags, skipped_fallbacks = build_dynamic_pattern(
+        arch, flag_patterns, missing_flags, skipped_fallbacks = load_isa_entries(
             isa_file=args.isa_file,
             arch_override=args.arch,
             include_fallbacks=args.include_fallbacks,
@@ -475,6 +606,20 @@ def main() -> None:
     except Exception as exc:
         sys.stderr.write(f"Error building ISA filter: {exc}\n")
         sys.exit(1)
+
+    combined_pattern = build_combined_pattern(flag_patterns)
+
+    if args.summarize_only:
+        log_files = collect_log_files(args.log_dir, args.log_file)
+        global_sets, _ = write_global_summary_log(
+            global_log_path=args.global_log,
+            log_files=log_files,
+            flag_patterns=flag_patterns,
+            base_dir=args.scan_dir,
+        )
+        print(f"Global summary written to {args.global_log}")
+        print(f"Incompatible sets: {' '.join(global_sets)}")
+        return
 
     print(f"Host platform: {arch}")
     print(f"Missing ISA flags to scan ({len(missing_flags)}): {', '.join(missing_flags) or 'none'}")
@@ -485,10 +630,10 @@ def main() -> None:
         )
 
     if args.dry_run_isa:
-        print(f"Compiled regex: {mnemonic_pattern.pattern if mnemonic_pattern else '<empty>'}")
+        print(f"Compiled regex: {combined_pattern.pattern if combined_pattern else '<empty>'}")
         return
 
-    if mnemonic_pattern is None:
+    if combined_pattern is None:
         print("Your CPU supports all target instruction sets in the dictionary. Nothing to scan.")
         return
 
@@ -517,6 +662,7 @@ def main() -> None:
 
         print(f"Discovered {len(binaries)} binary file(s) under '{args.scan_dir}'.")
         total_matches = 0
+        scanned_logs: list[str] = []
         for bin_path in binaries:
             if not os.path.isfile(bin_path):
                 sys.stderr.write(f"[SKIP] Missing file: {bin_path}\n")
@@ -524,12 +670,14 @@ def main() -> None:
             base_name = os.path.basename(bin_path)
             out_file = os.path.join(args.out_dir, f"{base_name}_cpu_scan.txt")
             log_path = os.path.join(args.log_dir, f"{base_name}.log")
+            scanned_logs.append(log_path)
 
             print(f"[SCAN] {bin_path} -> {out_file} (log: {log_path})")
             completed, matches = scan_binary(
                 binary_path=bin_path,
                 log_path=log_path,
-                mnemonic_pattern=mnemonic_pattern,
+                combined_pattern=combined_pattern,
+                flag_patterns=flag_patterns,
                 arch=arch,
                 missing_flags=missing_flags,
                 skipped_fallbacks=skipped_fallbacks,
@@ -541,7 +689,14 @@ def main() -> None:
             if not completed:
                 break
 
+        global_sets, _ = write_global_summary_log(
+            global_log_path=args.global_log,
+            log_files=scanned_logs,
+            flag_patterns=flag_patterns,
+            base_dir=args.scan_dir,
+        )
         print(f"Done. Scans in '{args.out_dir}/' and logs in '{args.log_dir}/' (total matches: {total_matches}).")
+        print(f"Global summary written to {args.global_log}: {' '.join(global_sets)}")
         return
 
     if not binary_path:
@@ -556,12 +711,19 @@ def main() -> None:
     scan_binary(
         binary_path=binary_path,
         log_path=resolved_log,
-        mnemonic_pattern=mnemonic_pattern,
+        combined_pattern=combined_pattern,
+        flag_patterns=flag_patterns,
         arch=arch,
         missing_flags=missing_flags,
         skipped_fallbacks=skipped_fallbacks,
         workers=args.workers,
         chunk_size=args.chunk_size,
+    )
+    write_global_summary_log(
+        global_log_path=args.global_log,
+        log_files=[resolved_log],
+        flag_patterns=flag_patterns,
+        base_dir=None,
     )
 
 
