@@ -14,19 +14,30 @@ SIMD_RE = re.compile(
 )
 
 DEFAULT_THREADS = min(4, os.cpu_count() or 1)
-_PRINT_LOCK = threading.Lock()
+_STDERR_LOCK = threading.Lock()
 
 
-def print_progress(done_chunks: int, total_chunks: int, total_guards: int) -> None:
-    if total_chunks <= 0:
-        return
-    pct = (done_chunks / total_chunks) * 100.0
-    bar_len = 30
-    filled = int(bar_len * done_chunks / total_chunks)
-    bar = "#" * filled + "-" * (bar_len - filled)
-    with _PRINT_LOCK:
-        sys.stderr.write(f"\r[{bar}] {pct:6.2f}% ({done_chunks}/{total_chunks} chunks) | guards: {total_guards}")
+def render_bar(done: int, total: int, label: str, suffix: str = "", width: int = 30) -> str:
+    safe_total = max(total, 1)
+    clamped = min(max(done, 0), safe_total)
+    pct = (clamped / safe_total) * 100.0
+    filled = int(width * clamped / safe_total)
+    bar = "#" * filled + "-" * (width - filled)
+    extra = f" | {suffix}" if suffix else ""
+    return f"\r[{bar}] {pct:6.2f}% {label}{extra}"
+
+
+def write_progress(line: str) -> None:
+    with _STDERR_LOCK:
+        sys.stderr.write(line)
         sys.stderr.flush()
+
+
+def get_binary_size(binary_path: str) -> int:
+    try:
+        return max(os.path.getsize(binary_path), 1)
+    except OSError:
+        return 1
 
 
 def get_ifunc_symbols(binary_path: str) -> list[tuple[str, int, int]]:
@@ -45,13 +56,44 @@ def get_ifunc_symbols(binary_path: str) -> list[tuple[str, int, int]]:
     return results
 
 
-def disassemble_instructions(binary_path: str) -> list[tuple[int, str]]:
-    proc = subprocess.run(["objdump", "-d", binary_path], capture_output=True, text=True, check=False)
+def disassemble_instructions(binary_path: str, quiet: bool = False) -> list[tuple[int, str]]:
+    file_size = get_binary_size(binary_path)
     insns: list[tuple[int, str]] = []
-    for line in proc.stdout.splitlines():
-        m = INSN_RE.match(line)
-        if m:
-            insns.append((int(m.group(1), 16), m.group(2).strip()))
+    proc = subprocess.Popen(
+        ["objdump", "-d", binary_path],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+
+    last_addr = 0
+    line_counter = 0
+    if not quiet:
+        write_progress(render_bar(0, file_size, "disassembling", f"insns: 0"))
+
+    assert proc.stdout is not None
+    try:
+        for raw_line in proc.stdout:
+            m = INSN_RE.match(raw_line)
+            if m:
+                addr = int(m.group(1), 16)
+                asm = m.group(2).strip()
+                insns.append((addr, asm))
+                last_addr = addr
+                line_counter += 1
+                if not quiet and line_counter % 4096 == 0:
+                    approx_done = min(last_addr & 0xFFFFFFFF, file_size)
+                    write_progress(render_bar(approx_done, file_size, "disassembling", f"insns: {len(insns)}"))
+    finally:
+        proc.stdout.close()
+        proc.wait()
+
+    if not quiet:
+        write_progress(render_bar(file_size, file_size, "disassembling", f"insns: {len(insns)}"))
+        sys.stderr.write("\n")
+        sys.stderr.flush()
+
     return insns
 
 
@@ -91,12 +133,8 @@ def run_scan(
     if not os.path.isfile(binary_path):
         raise FileNotFoundError(f"Binary not found: {binary_path}")
 
-    if not quiet:
-        sys.stderr.write(f"Disassembling {binary_path}...\n")
-        sys.stderr.flush()
-
     ifuncs = get_ifunc_symbols(binary_path)
-    insns = disassemble_instructions(binary_path)
+    insns = disassemble_instructions(binary_path, quiet=quiet)
 
     lines_out: list[str] = []
     if ifuncs:
@@ -106,13 +144,14 @@ def run_scan(
         lines_out.append("")
 
     total_insns = len(insns)
-    chunk_size = max(1, (total_insns + max(threads, 1) * 4 - 1) // max(threads, 1) * 4) if total_insns else 1
+    target_chunks = max(threads * 8, 16)
+    chunk_size = max(1, min(4096, (total_insns + target_chunks - 1) // target_chunks)) if total_insns else 1
     slices = [(s, min(s + chunk_size, total_insns)) for s in range(0, total_insns, chunk_size)]
 
     all_hits: list[tuple[int, int, str, list[str]]] = []
     done_chunks = 0
     if not quiet:
-        print_progress(0, len(slices), 0)
+        write_progress(render_bar(0, len(slices), f"0/{len(slices)} chunks", "guards: 0"))
 
     with ThreadPoolExecutor(max_workers=max(1, threads)) as pool:
         futures = [pool.submit(scan_slice, insns, s, e, window) for s, e in slices]
@@ -120,7 +159,9 @@ def run_scan(
             all_hits.extend(fut.result())
             done_chunks += 1
             if not quiet:
-                print_progress(done_chunks, len(slices), len(all_hits))
+                write_progress(
+                    render_bar(done_chunks, len(slices), f"{done_chunks}/{len(slices)} chunks", f"guards: {len(all_hits)}")
+                )
 
     if not quiet:
         sys.stderr.write("\n")
