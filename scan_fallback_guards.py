@@ -50,6 +50,62 @@ gdb.execute("run")
 """
 
 
+def sanitize_paths(text: str, base_dir: str | None = None) -> str:
+    """
+    Replace paths under the current working directory (or base_dir) with relative paths,
+    and mask any remaining /home/<user> or $HOME prefixes so user home directories are hidden.
+    """
+    if not text:
+        return text
+
+    cwd_abs = os.path.abspath(base_dir or os.getcwd())
+    home_abs = os.path.abspath(os.path.expanduser("~"))
+    env_home = os.environ.get("HOME", "").strip()
+
+    def _relativize_match(match: re.Match[str]) -> str:
+        raw_path = match.group(0)
+        # Preserve trailing punctuation if any
+        trailing = ""
+        while raw_path and raw_path[-1] in "),;:'\"]":
+            trailing = raw_path[-1] + trailing
+            raw_path = raw_path[:-1]
+        if not raw_path:
+            return match.group(0)
+
+        abs_candidate = os.path.abspath(raw_path)
+        try:
+            common = os.path.commonpath([cwd_abs, abs_candidate])
+            if common == cwd_abs:
+                rel = os.path.relpath(abs_candidate, start=cwd_abs)
+                if rel == ".":
+                    return "." + trailing
+                if not rel.startswith("."):
+                    rel = "./" + rel
+                return rel + trailing
+        except ValueError:
+            pass
+
+        for h in {home_abs, env_home}:
+            if h and abs_candidate.startswith(h.rstrip("/") + "/"):
+                sub = abs_candidate[len(h.rstrip("/")) :]
+                return "~" + sub + trailing
+            if h and abs_candidate == h.rstrip("/"):
+                return "~" + trailing
+
+        return match.group(0)
+
+    # Match POSIX file paths containing at least two path segments
+    sanitized = re.sub(r"(?:/[A-Za-z0-9_.-]+){2,}/?", _relativize_match, text)
+
+    # Fallback mask for any remaining literal home directory strings
+    for h in {home_abs, env_home}:
+        if h and h != "/":
+            sanitized = sanitized.replace(h, "~")
+
+    sanitized = re.sub(r"/home/[A-Za-z0-9_.-]+(?=(?:/|\s|$))", "~", sanitized)
+    return sanitized
+
+
 def parse_hex_addr(raw: str | None) -> int | None:
     if not raw:
         return None
@@ -166,10 +222,6 @@ def run_gdb_sigill_helper(
     timeout: int = 30,
     quiet: bool = False,
 ) -> tuple[int | None, str]:
-    """
-    Optionally run gdb with a temporary Python SIGILL helper script to capture crash PC and context.
-    Returns (fault_pc_or_none, formatted_gdb_output).
-    """
     script_path = None
     try:
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
@@ -214,10 +266,6 @@ def inspect_jump_targets(
     center_addr: int,
     radius_bytes: int = 0x200,
 ) -> list[str]:
-    """
-    Disassemble [center_addr - radius_bytes, center_addr + radius_bytes] with objdump
-    and report incoming jumps/calls into the neighborhood as well as outgoing branch targets.
-    """
     start_addr = max(0, center_addr - radius_bytes)
     stop_addr = center_addr + radius_bytes
     proc = subprocess.run(
@@ -314,7 +362,6 @@ def scan_slice(
     end_idx: int,
     window: int,
 ) -> list[tuple[int, int, str, list[str]]]:
-    """Return list of (index, addr, asm, nearby_simd_mnemonics) for guard hits in [start_idx, end_idx)."""
     hits: list[tuple[int, int, str, list[str]]] = []
     total_insns = len(insns)
     for i in range(start_idx, end_idx):
@@ -348,6 +395,7 @@ def run_scan(
     inspect_jumps: bool = False,
     jump_addr: int | None = None,
     jump_radius: int = 0x200,
+    sanitize: bool = True,
 ) -> str:
     if not os.path.isfile(binary_path):
         raise FileNotFoundError(f"Binary not found: {binary_path}")
@@ -446,6 +494,8 @@ def run_scan(
 
     lines_out.append(f"\nTotal cpuid/xgetbv guard instructions found: {len(all_hits)}")
     report = "\n".join(lines_out) + "\n"
+    if sanitize:
+        report = sanitize_paths(report)
 
     if output_path:
         parent = os.path.dirname(os.path.abspath(output_path))
@@ -529,6 +579,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=0x200,
         help="Byte radius around jump target address to inspect (default: 0x200)",
     )
+    parser.add_argument(
+        "--no-sanitize",
+        action="store_true",
+        help="Keep full paths instead of converting working-directory paths to relative paths and masking home directories",
+    )
     return parser
 
 
@@ -554,6 +609,7 @@ def main() -> None:
             inspect_jumps=args.inspect_jumps,
             jump_addr=parsed_jump_addr,
             jump_radius=args.jump_radius,
+            sanitize=not args.no_sanitize,
         )
     except Exception as exc:
         sys.stderr.write(f"Error: {exc}\n")
