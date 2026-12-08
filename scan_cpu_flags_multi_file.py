@@ -469,6 +469,8 @@ def write_global_summary_log(
             continue
         bin_path, bin_flags = extract_flags_from_log(log_path, flag_patterns)
         global_sets.update(bin_flags)
+        if not bin_flags:
+            continue
         rel_path = format_rel_path(bin_path, base_dir)
         file_name = os.path.basename(bin_path) if bin_path else os.path.basename(log_path)
         sorted_bin_flags = sorted(bin_flags)
