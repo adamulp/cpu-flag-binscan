@@ -108,19 +108,16 @@ def load_arch_file(arch_file: str) -> tuple[str | None, set[str]]:
     return arch, flags
 
 
-def load_isa_entries(
+def resolve_excluded_isa(
     isa_file: str,
     arch_override: str | None = None,
     arch_file: str | None = None,
     include_fallbacks: bool = False,
     extra_ignore_flags: set[str] | None = None,
-) -> tuple[str, dict[str, re.Pattern[str]], list[str], list[str]]:
+) -> tuple[str, dict[str, list[str]], list[str], list[str]]:
     """
-    Load ISA dictionary and return:
-      - resolved_arch
-      - dict mapping each active flag name -> compiled regex pattern
-      - list of missing flags being scanned
-      - list of runtime-fallback flags skipped
+    Compute unsupported/excluded ISA flags and their mnemonic lists from isa_mnemonics.json
+    compared against --arch-file or host CPU flags.
     """
     if not os.path.isfile(isa_file):
         raise FileNotFoundError(f"ISA dictionary not found: {isa_file}")
@@ -147,7 +144,7 @@ def load_isa_entries(
 
     missing_flags: list[str] = []
     skipped_fallbacks: list[str] = []
-    flag_patterns: dict[str, re.Pattern[str]] = {}
+    flag_mnemonics_map: dict[str, list[str]] = {}
 
     for flag_name, spec in arch_entries.items():
         flag_key = flag_name.lower()
@@ -156,10 +153,10 @@ def load_isa_entries(
 
         if isinstance(spec, list):
             has_fallback = False
-            flag_mnemonics = spec
+            raw_mnemonics = spec
         elif isinstance(spec, dict):
             has_fallback = bool(spec.get("runtime_fallback", False))
-            flag_mnemonics = spec.get("mnemonics", [])
+            raw_mnemonics = spec.get("mnemonics", [])
         else:
             continue
 
@@ -167,13 +164,166 @@ def load_isa_entries(
             skipped_fallbacks.append(flag_key)
             continue
 
-        clean_mnemonics = [m for m in flag_mnemonics if m]
+        clean_mnemonics = [m for m in raw_mnemonics if m]
         if not clean_mnemonics:
             continue
 
         missing_flags.append(flag_key)
+        flag_mnemonics_map[flag_key] = clean_mnemonics
+
+    return arch, flag_mnemonics_map, missing_flags, skipped_fallbacks
+
+
+def export_exclude_file(
+    export_path: str,
+    isa_file: str,
+    arch_override: str | None = None,
+    arch_file: str | None = None,
+    include_fallbacks: bool = False,
+    extra_ignore_flags: set[str] | None = None,
+) -> tuple[str, list[str]]:
+    """
+    Export blacklisted/excluded ISA flags and their mnemonics to a standalone JSON file
+    without scanning binaries.
+    """
+    arch, flag_mnemonics_map, missing_flags, _ = resolve_excluded_isa(
+        isa_file=isa_file,
+        arch_override=arch_override,
+        arch_file=arch_file,
+        include_fallbacks=include_fallbacks,
+        extra_ignore_flags=extra_ignore_flags,
+    )
+
+    parent = os.path.dirname(os.path.abspath(export_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    payload = {
+        "arch": arch,
+        "excluded_flags": missing_flags,
+        "patterns": flag_mnemonics_map,
+    }
+    with open(export_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+
+    return arch, missing_flags
+
+
+def load_exclude_file(
+    exclude_file: str,
+    isa_file: str | None = None,
+    arch_override: str | None = None,
+) -> tuple[str, dict[str, re.Pattern[str]], list[str], list[str]]:
+    """
+    Load a standalone excluded/blacklisted ISA JSON file directly, bypassing host CPU checks,
+    --arch-file, --include-fallbacks, and standard ISA diffing.
+    """
+    if not os.path.isfile(exclude_file):
+        raise FileNotFoundError(f"Excluded flags file not found: {exclude_file}")
+
+    with open(exclude_file, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid excluded flags file format in {exclude_file}: expected JSON object")
+
+    raw_arch = data.get("arch")
+    arch = (
+        normalize_arch(arch_override)
+        if arch_override
+        else (normalize_arch(raw_arch) if isinstance(raw_arch, str) and raw_arch.strip() else normalize_arch(os.uname().machine))
+    )
+
+    patterns_obj = data.get("patterns")
+    excluded_list = data.get("excluded_flags")
+
+    flag_patterns: dict[str, re.Pattern[str]] = {}
+    target_flags: list[str] = []
+
+    if isinstance(patterns_obj, dict) and patterns_obj:
+        ordered_keys = (
+            [str(k).strip().lower() for k in excluded_list if str(k).strip()]
+            if isinstance(excluded_list, list)
+            else [str(k).strip().lower() for k in patterns_obj.keys() if str(k).strip()]
+        )
+        # Preserve any keys in patterns_obj that weren't explicitly listed in excluded_flags
+        for k in patterns_obj.keys():
+            kl = str(k).strip().lower()
+            if kl and kl not in ordered_keys:
+                ordered_keys.append(kl)
+
+        norm_patterns = {str(k).strip().lower(): v for k, v in patterns_obj.items()}
+        for flag_key in ordered_keys:
+            raw_mnemonics = norm_patterns.get(flag_key)
+            if not isinstance(raw_mnemonics, list):
+                continue
+            clean_mnemonics = [str(m) for m in raw_mnemonics if str(m).strip()]
+            if not clean_mnemonics:
+                continue
+            target_flags.append(flag_key)
+            flag_patterns[flag_key] = re.compile(r"\b(" + "|".join(clean_mnemonics) + r")\b")
+
+        return arch, flag_patterns, target_flags, []
+
+    # Fallback if the exclude file only lists "excluded_flags" without embedded "patterns"
+    if not isinstance(excluded_list, list):
+        raise ValueError(
+            f"Invalid excluded flags file in {exclude_file}: expected 'patterns' dict or 'excluded_flags' list"
+        )
+    if not isa_file or not os.path.isfile(isa_file):
+        raise FileNotFoundError(
+            f"Exclude file '{exclude_file}' has no embedded 'patterns', and ISA dictionary was not found: {isa_file}"
+        )
+
+    with open(isa_file, "r", encoding="utf-8") as f:
+        isa_db = json.load(f)
+
+    if arch not in isa_db or not isinstance(isa_db[arch], dict):
+        available = [k for k in isa_db.keys() if not k.startswith("_")]
+        raise RuntimeError(f"Architecture '{arch}' not defined in {isa_file}. Available: {', '.join(available)}")
+
+    arch_entries = {k.lower(): v for k, v in isa_db[arch].items()}
+    for raw_flag in excluded_list:
+        flag_key = str(raw_flag).strip().lower()
+        if not flag_key or flag_key not in arch_entries:
+            continue
+        spec = arch_entries[flag_key]
+        raw_mnemonics = spec if isinstance(spec, list) else (spec.get("mnemonics", []) if isinstance(spec, dict) else [])
+        clean_mnemonics = [str(m) for m in raw_mnemonics if str(m).strip()]
+        if not clean_mnemonics:
+            continue
+        target_flags.append(flag_key)
         flag_patterns[flag_key] = re.compile(r"\b(" + "|".join(clean_mnemonics) + r")\b")
 
+    return arch, flag_patterns, target_flags, []
+
+
+def load_isa_entries(
+    isa_file: str,
+    arch_override: str | None = None,
+    arch_file: str | None = None,
+    include_fallbacks: bool = False,
+    extra_ignore_flags: set[str] | None = None,
+) -> tuple[str, dict[str, re.Pattern[str]], list[str], list[str]]:
+    """
+    Load ISA dictionary and return:
+      - resolved_arch
+      - dict mapping each active flag name -> compiled regex pattern
+      - list of missing flags being scanned
+      - list of runtime-fallback flags skipped
+    """
+    arch, flag_mnemonics_map, missing_flags, skipped_fallbacks = resolve_excluded_isa(
+        isa_file=isa_file,
+        arch_override=arch_override,
+        arch_file=arch_file,
+        include_fallbacks=include_fallbacks,
+        extra_ignore_flags=extra_ignore_flags,
+    )
+    flag_patterns = {
+        flag_key: re.compile(r"\b(" + "|".join(mnemonics) + r")\b")
+        for flag_key, mnemonics in flag_mnemonics_map.items()
+    }
     return arch, flag_patterns, missing_flags, skipped_fallbacks
 
 
@@ -612,6 +762,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Export local architecture and supported CPU flags to a JSON file and exit without scanning binaries",
     )
     parser.add_argument(
+        "--export-exclude",
+        dest="export_exclude",
+        default=None,
+        help="Build excluded/blacklisted ISA flags from --arch-file or local CPU info, save to JSON, and exit",
+    )
+    parser.add_argument(
+        "--exclude-file",
+        dest="exclude_file",
+        default=None,
+        help="Import excluded/blacklisted ISA JSON directly, bypassing host CPU, --arch-file, --include-fallbacks, and ISA diffing",
+    )
+    parser.add_argument(
         "--include-fallbacks",
         action="store_true",
         help="Also scan instruction sets marked with runtime_fallback=true in the ISA dictionary",
@@ -662,14 +824,41 @@ def main() -> None:
         return
 
     extra_ignore = {tok.strip() for tok in args.ignore_flags.split(",") if tok.strip()}
-    try:
-        arch, flag_patterns, missing_flags, skipped_fallbacks = load_isa_entries(
-            isa_file=args.isa_file,
-            arch_override=args.arch,
-            arch_file=args.arch_file,
-            include_fallbacks=args.include_fallbacks,
-            extra_ignore_flags=extra_ignore,
+
+    if args.export_exclude:
+        try:
+            arch, excluded_flags = export_exclude_file(
+                export_path=args.export_exclude,
+                isa_file=args.isa_file,
+                arch_override=args.arch,
+                arch_file=args.arch_file,
+                include_fallbacks=args.include_fallbacks,
+                extra_ignore_flags=extra_ignore,
+            )
+        except Exception as exc:
+            sys.stderr.write(f"Error exporting excluded flags file: {exc}\n")
+            sys.exit(1)
+        print(
+            f"Exported {len(excluded_flags)} excluded ISA flag(s) for '{arch}' to {args.export_exclude}: "
+            f"{', '.join(excluded_flags) or 'none'}"
         )
+        return
+
+    try:
+        if args.exclude_file:
+            arch, flag_patterns, missing_flags, skipped_fallbacks = load_exclude_file(
+                exclude_file=args.exclude_file,
+                isa_file=args.isa_file,
+                arch_override=args.arch,
+            )
+        else:
+            arch, flag_patterns, missing_flags, skipped_fallbacks = load_isa_entries(
+                isa_file=args.isa_file,
+                arch_override=args.arch,
+                arch_file=args.arch_file,
+                include_fallbacks=args.include_fallbacks,
+                extra_ignore_flags=extra_ignore,
+            )
     except Exception as exc:
         sys.stderr.write(f"Error building ISA filter: {exc}\n")
         sys.exit(1)
@@ -688,8 +877,9 @@ def main() -> None:
         print(f"Incompatible sets: {' '.join(global_sets)}")
         return
 
-    print(f"Host platform: {arch}")
-    print(f"Missing ISA flags to scan ({len(missing_flags)}): {', '.join(missing_flags) or 'none'}")
+    source_label = f"exclude-file: {args.exclude_file}" if args.exclude_file else arch
+    print(f"Target platform: {source_label}")
+    print(f"Excluded ISA flags to scan ({len(missing_flags)}): {', '.join(missing_flags) or 'none'}")
     if skipped_fallbacks:
         print(
             f"Skipped runtime-fallback flags ({len(skipped_fallbacks)}): {', '.join(skipped_fallbacks)} "
@@ -701,7 +891,7 @@ def main() -> None:
         return
 
     if combined_pattern is None:
-        print("Your CPU supports all target instruction sets in the dictionary. Nothing to scan.")
+        print("No excluded instruction sets configured to scan. Nothing to do.")
         return
 
     binary_path = args.binary_path or args.pos_binary
