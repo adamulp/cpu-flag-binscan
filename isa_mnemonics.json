@@ -1,0 +1,72 @@
+{
+  "_comment": "Maps Linux lscpu flags to disassembly mnemonics. Set runtime_fallback=true for ISAs commonly guarded by CPUID dispatchers.",
+  "x86_64": {
+    "ssse3": {
+      "runtime_fallback": false,
+      "mnemonics": [
+        "pshufb", "pmaddubsw", "phaddw", "phaddd", "phaddsw",
+        "phsubw", "phsubd", "phsubsw", "psignb", "psignw",
+        "psignd", "pmulhrsw", "palignr", "pabsb", "pabsw", "pabsd"
+      ]
+    },
+    "sse4_1": {
+      "runtime_fallback": false,
+      "mnemonics": [
+        "pinsrq", "pinsrd", "pinsrb", "pextrq", "pextrd", "pextrb",
+        "pblendvb", "pblendw", "blendps", "blendpd", "blendvps", "blendvpd",
+        "ptest", "pcmpeqq", "packusdw", "pmovsx\\w*", "pmovzx\\w*",
+        "mpsadbw", "phminposuw", "pmuldq", "pmulld", "dpps", "dppd",
+        "roundps", "roundpd", "roundss", "roundsd", "insertps", "extractps"
+      ]
+    },
+    "sse4_2": {
+      "runtime_fallback": false,
+      "mnemonics": [
+        "pcmpgtq", "pcmpestri", "pcmpestrm", "pcmpistri", "pcmpistrm", "crc32"
+      ]
+    },
+    "popcnt": {
+      "runtime_fallback": false,
+      "mnemonics": ["popcnt"]
+    },
+    "abm": {
+      "runtime_fallback": false,
+      "mnemonics": ["lzcnt"]
+    },
+    "bmi1": {
+      "runtime_fallback": false,
+      "mnemonics": ["tzcnt", "bextr", "blsi", "blsr", "blsmsk", "andn"]
+    },
+    "bmi2": {
+      "runtime_fallback": false,
+      "mnemonics": ["pdep", "pext", "bzhi", "mulx", "rorx", "sarx", "shlx", "shrx"]
+    },
+    "adx": {
+      "runtime_fallback": true,
+      "mnemonics": ["adox", "adcx"]
+    },
+    "avx": {
+      "runtime_fallback": true,
+      "mnemonics": [
+        "vzeroupper", "vzeroall", "vbroadcast\\w*",
+        "vmovaps", "vmovups", "vmovdqa", "vmovdqu",
+        "vaddps", "vaddpd", "vsubps", "vsubpd", "vmulps", "vmulpd"
+      ]
+    },
+    "avx2": {
+      "runtime_fallback": true,
+      "mnemonics": [
+        "vpbroadcast\\w*", "vpadd\\w*", "vpsub\\w*", "vpmul\\w*",
+        "vmovdqu\\w*", "vperm\\w*", "vpgather\\w*"
+      ]
+    },
+    "fma": {
+      "runtime_fallback": true,
+      "mnemonics": ["vfmadd\\w*", "vfmsub\\w*", "vfnmadd\\w*", "vfnmsub\\w*"]
+    },
+    "avx512f": {
+      "runtime_fallback": true,
+      "mnemonics": ["vpternlog\\w*", "vpmovm2\\w*", "vpmov\\w*2m", "kmov\\w*", "kortest\\w*"]
+    }
+  }
+}
