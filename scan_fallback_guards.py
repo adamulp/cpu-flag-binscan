@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 import os
 import re
 import subprocess
@@ -10,17 +11,65 @@ import threading
 
 INSN_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2}\s+)+\s*(.*)$")
 GUARD_RE = re.compile(r"\b(cpuid|xgetbv)\b")
+MNEMONIC_TOKEN_RE = re.compile(r"^\s*([a-zA-Z0-9_]+)")
 SIMD_RE = re.compile(
     r"\b(v[a-z0-9_]+|pshufb|pblendvb|pcmpgtq|pinsrq|pinsrd|pinsrb|pextrq|pextrd|pextrb|lzcnt|tzcnt|pdep|pext|adox|adcx)\b"
 )
 BRANCH_TARGET_RE = re.compile(r"\b(j[a-z]+|call)\s+\*?(?:0x)?([0-9a-fA-F]+)")
 PC_HEX_RE = re.compile(r"\b0x([0-9a-fA-F]+)\b")
-BT_FRAME_RE = re.compile(r"^\s*#(\d+)\s+0x([0-9a-fA-F]+)\b")
+BT_FRAME_RE = re.compile(r"\s*#(\d+)\s+0x([0-9a-fA-F]+)\b")
 MAPPING_RE = re.compile(
     r"^\s*0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+0x[0-9a-fA-F]+\s+0x[0-9a-fA-F]+\s+(\S+)(?:\s+(.*))?$"
 )
 STACK_LINE_RE = re.compile(r"^\s*0x([0-9a-fA-F]+):\s+(.*)$")
 REG_PTR_RE = re.compile(r"^\s*(rip|rsp|rbp)\s+0x([0-9a-fA-F]+)\b")
+
+DEFAULT_ISA_MNEMONICS: dict[str, dict[str, object]] = {
+    "ssse3": {
+        "runtime_fallback": False,
+        "mnemonics": [
+            "pshufb", "pmaddubsw", "phaddw", "phaddd", "phaddsw",
+            "phsubw", "phsubd", "phsubsw", "psignb", "psignw",
+            "psignd", "pmulhrsw", "palignr", "pabsb", "pabsw", "pabsd",
+        ],
+    },
+    "sse4_1": {
+        "runtime_fallback": False,
+        "mnemonics": [
+            "pinsrq", "pinsrd", "pinsrb", "pextrq", "pextrd", "pextrb",
+            "pblendvb", "pblendw", "blendps", "blendpd", "blendvps", "blendvpd",
+            "ptest", "pcmpeqq", "packusdw", "pmovsx\\w*", "pmovzx\\w*",
+            "mpsadbw", "phminposuw", "pmuldq", "pmulld", "dpps", "dppd",
+            "roundps", "roundpd", "roundss", "roundsd", "insertps", "extractps",
+        ],
+    },
+    "sse4_2": {
+        "runtime_fallback": False,
+        "mnemonics": ["pcmpgtq", "pcmpestri", "pcmpestrm", "pcmpistri", "pcmpistrm", "crc32"],
+    },
+    "popcnt": {"runtime_fallback": False, "mnemonics": ["popcnt"]},
+    "abm": {"runtime_fallback": False, "mnemonics": ["lzcnt"]},
+    "bmi1": {"runtime_fallback": False, "mnemonics": ["tzcnt", "bextr", "blsi", "blsr", "blsmsk", "andn"]},
+    "bmi2": {"runtime_fallback": False, "mnemonics": ["pdep", "pext", "bzhi", "mulx", "rorx", "sarx", "shlx", "shrx"]},
+    "adx": {"runtime_fallback": True, "mnemonics": ["adox", "adcx"]},
+    "avx": {
+        "runtime_fallback": True,
+        "mnemonics": [
+            "vzeroupper", "vzeroall", "vbroadcast\\w*",
+            "vmovaps", "vmovups", "vmovdqa", "vmovdqu",
+            "vaddps", "vaddpd", "vsubps", "vsubpd", "vmulps", "vmulpd",
+        ],
+    },
+    "avx2": {
+        "runtime_fallback": True,
+        "mnemonics": [
+            "vpbroadcast\\w*", "vpadd\\w*", "vpsub\\w*", "vpmul\\w*",
+            "vmovdqu\\w*", "vperm\\w*", "vpgather\\w*",
+        ],
+    },
+    "fma": {"runtime_fallback": True, "mnemonics": ["vfmadd\\w*", "vfmsub\\w*", "vfnmadd\\w*", "vfnmsub\\w*"]},
+    "avx512f": {"runtime_fallback": True, "mnemonics": ["vpternlog\\w*", "vpmovm2\\w*", "vpmov\\w*2m", "kmov\\w*", "kortest\\w*"]},
+}
 
 DEFAULT_THREADS = min(4, os.cpu_count() or 1)
 _STDERR_LOCK = threading.Lock()
@@ -141,6 +190,181 @@ def parse_exec_ranges(gdb_text: str) -> list[tuple[int, int, str]]:
     return exec_ranges
 
 
+    raw_map: dict[str, dict[str, object]] = DEFAULT_ISA_MNEMONICS
+    if path and os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        arch_block = data.get(arch) if isinstance(data, dict) else None
+        if isinstance(arch_block, dict):
+            raw_map = arch_block
+
+    compiled: dict[str, tuple[bool, list[re.Pattern[str]]]] = {}
+    for flag, spec in raw_map.items():
+        if not isinstance(spec, dict):
+            continue
+        fallback = bool(spec.get("runtime_fallback", False))
+        pats: list[re.Pattern[str]] = []
+        for pat in spec.get("mnemonics", []):
+            if isinstance(pat, str) and pat.strip():
+                pats.append(re.compile(f"^(?:{pat})$", re.IGNORECASE))
+        compiled[flag] = (fallback, pats)
+    return compiled
+
+
+def load_baseline_flags(path: str | None) -> set[str]:
+    if not path or not os.path.isfile(path):
+        return set()
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    flags = data.get("flags", []) if isinstance(data, dict) else []
+    return {str(fl).strip() for fl in flags if str(fl).strip()}
+
+
+def load_excluded_flags(path: str | None) -> set[str]:
+    if not path or not os.path.isfile(path):
+        return set()
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        return set()
+    excluded = {str(fl).strip() for fl in data.get("excluded_flags", []) if str(fl).strip()}
+    patterns = data.get("patterns", {})
+    if isinstance(patterns, dict):
+        excluded.update(str(k).strip() for k in patterns.keys() if str(k).strip())
+    return excluded
+
+
+def classify_instruction_isa(
+    asm: str,
+    isa_table: dict[str, tuple[bool, list[re.Pattern[str]]]],
+    baseline_flags: set[str],
+    excluded_flags: set[str],
+) -> list[dict[str, object]]:
+    m_mnem = MNEMONIC_TOKEN_RE.match(asm)
+    if not m_mnem:
+        return []
+    mnemonic = m_mnem.group(1).lower()
+    matches: list[dict[str, object]] = []
+    for flag, (runtime_fallback, patterns) in isa_table.items():
+        if any(pat.match(mnemonic) for pat in patterns):
+            in_baseline = (flag in baseline_flags) if baseline_flags else None
+            in_excluded = (flag in excluded_flags) if excluded_flags else None
+            unsupported_by_baseline = (in_baseline is False) or (in_excluded is True)
+            matches.append(
+                {
+                    "flag": flag,
+                    "mnemonic": mnemonic,
+                    "runtime_fallback": runtime_fallback,
+                    "in_baseline": in_baseline,
+                    "in_excluded": in_excluded,
+                    "unsupported_by_baseline": unsupported_by_baseline,
+                }
+            )
+    return matches
+
+
+def inspect_binary_metadata(
+    binary_path: str,
+    fault_pc: int | None = None,
+    isa_mnemonics_path: str | None = None,
+    baseline_path: str | None = None,
+    exclude_path: str | None = None,
+) -> list[str]:
+    """
+    Summarize debug symbol availability, bundle/runtime indicators from ELF sections,
+    and ISA flag classification around the fault PC (if available).
+    """
+    lines: list[str] = ["=== Binary & CPU Feature Diagnostics ==="]
+
+    # 1. Debug symbols / DWARF / symbol table check
+    has_debug_sections = False
+    has_symtab = False
+    section_names: list[str] = []
+    sec_proc = subprocess.run(["readelf", "-SW", binary_path], capture_output=True, text=True, check=False)
+    for line in sec_proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0].startswith("[") and parts[0].endswith("]"):
+            sec_name = parts[1]
+            sec_type = parts[2]
+            section_names.append(sec_name)
+            if sec_name.startswith(".debug") or sec_name in (".zdebug_info", ".zdebug_line"):
+                has_debug_sections = True
+            if sec_type == "SYMTAB" or sec_name == ".symtab":
+                has_symtab = True
+
+    if has_debug_sections and has_symtab:
+        sym_status = "Present (.debug* sections and .symtab found)"
+    elif has_symtab:
+        sym_status = "Partial (.symtab present, but no DWARF .debug* sections; source/line info unavailable)"
+    else:
+        sym_status = "Absent (stripped/no DWARF .debug* sections or .symtab; addr2line/function names will be '??')"
+    lines.append(f"  - Debug & symbol info: {sym_status}")
+
+    # 2. Bundle / runtime detection
+    bundle_tags: list[str] = []
+    sec_set = set(section_names)
+    if any(s.startswith(".bun") or "bun" in s for s in sec_set):
+        bundle_tags.append("Bun standalone bundle (.bun / .bun_builtins sections)")
+    if any("jsc" in s or "wtf" in s for s in sec_set):
+        bundle_tags.append("JavaScriptCore / WTF runtime sections")
+    if any("v8" in s for s in sec_set):
+        bundle_tags.append("V8 runtime sections")
+    if not bundle_tags:
+        strings_proc = subprocess.run(
+            ["strings", "-n", "8", binary_path], capture_output=True, text=True, check=False
+        )
+        sample_strings = strings_proc.stdout[:200000].lower()
+        if "bun:" in sample_strings or "__bun" in sample_strings:
+            bundle_tags.append("Bun runtime strings detected")
+        elif "node_version" in sample_strings or "libuv" in sample_strings:
+            bundle_tags.append("Node.js / libuv runtime strings detected")
+    bundle_desc = ", ".join(bundle_tags) if bundle_tags else "Standard ELF / native runtime (no specialized bundle tag detected)"
+    lines.append(f"  - Runtime / bundle type: {bundle_desc}")
+
+    # 3. ISA mnemonic & baseline support check around fault_pc
+    if fault_pc is not None:
+        isa_table = load_isa_mnemonics(isa_mnemonics_path)
+        baseline_flags = load_baseline_flags(baseline_path)
+        excluded_flags = load_excluded_flags(exclude_path)
+        insns = disassemble_window_brief(binary_path, fault_pc - 0x18, fault_pc + 0x10)
+        fault_asm = ""
+        for addr, asm in insns:
+            if addr == fault_pc:
+                fault_asm = asm
+                break
+        if not fault_asm and insns:
+            nearest_addr, nearest_asm = min(insns, key=lambda item: abs(item[0] - fault_pc))
+            fault_asm = f"{nearest_asm} (nearest @ 0x{nearest_addr:x})"
+
+        if fault_asm:
+            lines.append(f"  - Fault instruction @ 0x{fault_pc:x}: {fault_asm}")
+            isa_hits = classify_instruction_isa(fault_asm, isa_table, baseline_flags, excluded_flags)
+            if isa_hits:
+                for hit in isa_hits:
+                    flag = str(hit["flag"])
+                    fb = "yes" if hit["runtime_fallback"] else "no"
+                    base_str = (
+                        "in baseline"
+                        if hit["in_baseline"] is True
+                        else ("NOT in baseline" if hit["in_baseline"] is False else "baseline check skipped")
+                    )
+                    excl_str = (
+                        "in excluded_flags"
+                        if hit["in_excluded"] is True
+                        else ("not in excluded_flags" if hit["in_excluded"] is False else "exclude check skipped")
+                    )
+                    flag_verdict = "LIKELY UNSUPPORTED ON BASELINE" if hit["unsupported_by_baseline"] else "check CPU flags"
+                    lines.append(
+                        f"  - ISA match: mnemonic '{hit['mnemonic']}' maps to flag '{flag}' "
+                        f"(runtime_fallback={fb}; {base_str}; {excl_str}) -> {flag_verdict}"
+                    )
+            else:
+                lines.append(f"  - ISA match: '{fault_asm}' did not match configured ISA mnemonic patterns.")
+
+    lines.append("")
+    return lines
+
+
 def detect_gdb_caller_confusion(gdb_text: str) -> tuple[list[str], list[tuple[int, int]]]:
     """
     Analyze GDB backtrace and optional memory mappings for suspicious/confusing frames
@@ -255,12 +479,13 @@ def recover_probable_callers(
             tokens = m_stk.group(2).split()
             qwords: list[int] = []
             for tok in tokens:
-                if tok.startswith("0x") or tok.startswith("<"):
-                    if tok.startswith("0x"):
-                        try:
-                            qwords.append(int(tok, 16))
-                        except ValueError:
-                            break
+                if tok.startswith("0x"):
+                    try:
+                        qwords.append(int(tok, 16))
+                    except ValueError:
+                        break
+                elif tok.startswith("<"):
+                    continue
                 else:
                     break
             if len(qwords) in (1, 2, 4):
@@ -536,6 +761,9 @@ def run_scan(
     jump_radius: int = 0x200,
     sanitize: bool = True,
     skip_full_scan: bool = False,
+    isa_mnemonics_path: str | None = None,
+    baseline_path: str | None = None,
+    exclude_path: str | None = None,
 ) -> str:
     if not os.path.isfile(binary_path):
         raise FileNotFoundError(f"Binary not found: {binary_path}")
@@ -568,6 +796,15 @@ def run_scan(
                     frames=parsed_frames,
                     binary_path=binary_path,
                     fault_pc=fault_pc,
+                )
+            )
+            lines_out.extend(
+                inspect_binary_metadata(
+                    binary_path=binary_path,
+                    fault_pc=fault_pc,
+                    isa_mnemonics_path=isa_mnemonics_path,
+                    baseline_path=baseline_path,
+                    exclude_path=exclude_path,
                 )
             )
 
@@ -735,6 +972,21 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip full binary disassembly, IFUNC lookup, and cpuid/xgetbv guard scanning after GDB/jump steps",
     )
+    parser.add_argument(
+        "--isa-mnemonics",
+        default=None,
+        help="Path to isa_mnemonics JSON mapping CPU flags to instruction mnemonics/patterns",
+    )
+    parser.add_argument(
+        "--baseline-json",
+        default=None,
+        help="Path to baseline CPU flags JSON (e.g. baseline-x86_64.json)",
+    )
+    parser.add_argument(
+        "--exclude-json",
+        default=None,
+        help="Path to baseline exclusion JSON (e.g. baseline-exclude-x86_64.json)",
+    )
     return parser
 
 
@@ -762,6 +1014,9 @@ def main() -> None:
             jump_radius=args.jump_radius,
             sanitize=not args.no_sanitize,
             skip_full_scan=args.skip_full_scan,
+            isa_mnemonics_path=args.isa_mnemonics,
+            baseline_path=args.baseline_json,
+            exclude_path=args.exclude_json,
         )
     except Exception as exc:
         sys.stderr.write(f"Error: {exc}\n")

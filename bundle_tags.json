@@ -1,0 +1,24 @@
+{
+  "bundles": [
+    {
+      "name": "Bun standalone bundle",
+      "sections": [".bun", ".bun_builtins"],
+      "strings": ["bun:", "__bun"]
+    },
+    {
+      "name": "JavaScriptCore / WTF runtime",
+      "sections": ["__wtf_config", "__jsc_opcodes", "jsc", "wtf"],
+      "strings": ["JavaScriptCore"]
+    },
+    {
+      "name": "V8 runtime",
+      "sections": ["v8"],
+      "strings": ["v8::Isolate"]
+    },
+    {
+      "name": "Node.js / libuv runtime",
+      "sections": [],
+      "strings": ["node_version", "uv_run"]
+    }
+  ]
+}
