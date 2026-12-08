@@ -1,4 +1,4 @@
-# ELF CPU Instruction Scanner (`scan_cpu_flags.py`)
+# ELF CPU Instruction Scanner (`flagscan_cli.py`)
 
 A multi-core Python 3 utility for scanning Linux x86-64 ELF binaries, shared libraries (`.so`), and native Node.js addons (`.node`) for SIMD and bit-manipulation instructions unsupported by older x86-64 CPUs (such as SSSE3, SSE4.1, SSE4.2, AVX/AVX2, FMA, BMI1/BMI2, and ADX).
 
@@ -20,10 +20,10 @@ A multi-core Python 3 utility for scanning Linux x86-64 ELF binaries, shared lib
 
 ## Installation
 
-1. Save the scanner script as `scan_cpu_flags.py`.
+1. Save the scanner script as `flagscan_cli.py`.
 2. Make the script executable:
    ```bash
-   chmod +x scan_cpu_flags.py
+   chmod +x flagscan_cli.py
    ```
 
 ## Command-Line Options
@@ -38,7 +38,7 @@ A multi-core Python 3 utility for scanning Linux x86-64 ELF binaries, shared lib
 | `-w` | `--workers <int>` | `min(4, cpu_count)` | Number of parallel worker processes. |
 | `-c` | `--chunk-size <size>` | `0x40000` (256 KB) | Disassembly chunk size in bytes. Supports hexadecimal (`0x40000`), decimal (`262144`), or suffixed (`256K`, `1M`) values. |
 
-*(Legacy positional arguments `./scan_cpu_flags.py <binary_path> <log_file>` also remain supported for backward compatibility.)*
+*(Legacy positional arguments `./flagscan_cli.py <binary_path> <log_file>` also remain supported for backward compatibility.)*
 
 ## Usage
 
@@ -47,7 +47,7 @@ A multi-core Python 3 utility for scanning Linux x86-64 ELF binaries, shared lib
 Recursively discover and scan all ELF binaries, shared objects, and `.node` modules within a directory:
 
 ```bash
-./scan_cpu_flags.py \
+./flagscan_cli.py \
   --dir ./opt/OpenCode \
   --out-dir ./cpu_scans \
   --log-dir ./cpu_scan_logs \
@@ -64,7 +64,7 @@ In directory mode, the scanner creates two output files per discovered binary `<
 Scan an individual executable or shared library with named arguments:
 
 ```bash
-./scan_cpu_flags.py \
+./flagscan_cli.py \
   --binary ./opt/OpenCode/resources/opencode-cli \
   --log-file ./cpu_scan_logs/opencode-cli.log \
   --workers 4
@@ -77,7 +77,7 @@ Press `Ctrl-C` at any time to stop a single-binary or directory scan in progress
 To pick up right where you left off, run the exact same command again:
 
 ```bash
-./scan_cpu_flags.py --dir ./opt/OpenCode --out-dir ./cpu_scans --log-dir ./cpu_scan_logs
+./flagscan_cli.py --dir ./opt/OpenCode --out-dir ./cpu_scans --log-dir ./cpu_scan_logs
 ```
 
 For each binary, the scanner inspects the existing `.log` file:
@@ -100,7 +100,7 @@ When a new log file is initialized, it begins with a metadata header followed by
 
 ## Customization
 
-- **Target instructions:** Edit `MNEMONIC_PATTERN` near the top of `scan_cpu_flags.py` to add or remove x86-64 instruction mnemonics based on your target host's `lscpu` flags.
+- **Target instructions:** Edit `MNEMONIC_PATTERN` near the top of `flagscan_cli.py` to add or remove x86-64 instruction mnemonics based on your target host's `lscpu` flags.
 - **Discovery filters:** Edit `discover_binaries()` if you want to include additional file extensions or exclude specific subdirectories during `find` traversal.
 
 ## Troubleshooting

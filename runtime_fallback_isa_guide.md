@@ -50,7 +50,7 @@ Skipped runtime-fallback flags (5): adx, avx, avx2, fma, avx512f (pass --include
 If a binary still crashes with `Illegal instruction` after resolving baseline flags, re-scan that specific target with `--include-fallbacks`:
 
 ```bash
-python3 ./scan_cpu_flags.py \
+python3 ./flagscan_cli.py \
   --binary ./opt/OpenCode/resources/opencode-cli \
   --include-fallbacks
 ```
@@ -73,7 +73,7 @@ To treat specific instruction sets (such as `avx` and `avx2`) as mandatory non-f
 Alternatively, you can enable all fallbacks via CLI and selectively exclude noisy sets using `--ignore-flags`:
 
 ```bash
-python3 ./scan_cpu_flags.py \
+python3 ./flagscan_cli.py \
   --dir ./opt/OpenCode \
   --include-fallbacks \
   --ignore-flags avx512f,adx
