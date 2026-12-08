@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 
 INSN_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2}\s+)+\s*(.*)$")
@@ -12,9 +13,32 @@ GUARD_RE = re.compile(r"\b(cpuid|xgetbv)\b")
 SIMD_RE = re.compile(
     r"\b(v[a-z0-9_]+|pshufb|pblendvb|pcmpgtq|pinsrq|pinsrd|pinsrb|pextrq|pextrd|pextrb|lzcnt|tzcnt|pdep|pext|adox|adcx)\b"
 )
+PC_HEX_RE = re.compile(r"\b0x([0-9a-fA-F]+)\b")
 
 DEFAULT_THREADS = min(4, os.cpu_count() or 1)
 _STDERR_LOCK = threading.Lock()
+
+GDB_HELPER_SCRIPT = """import gdb
+
+def on_stop(event):
+    if isinstance(event, gdb.SignalEvent) and event.stop_signal == "SIGILL":
+        frame = gdb.selected_frame()
+        pc = frame.pc()
+        print(f"[GDB_SIGILL] pc=0x{pc:x}")
+        try:
+            gdb.execute("x/12i $pc-24", to_string=False)
+        except gdb.error:
+            pass
+        try:
+            gdb.execute("bt 12", to_string=False)
+        except gdb.error:
+            pass
+        gdb.execute("quit")
+
+gdb.events.stop.connect(on_stop)
+gdb.execute("set pagination off")
+gdb.execute("run")
+"""
 
 
 def render_bar(done: int, total: int, label: str, suffix: str = "", width: int = 30) -> str:
@@ -56,6 +80,55 @@ def get_ifunc_symbols(binary_path: str) -> list[tuple[str, int, int]]:
     return results
 
 
+def run_gdb_sigill_helper(
+    binary_path: str,
+    gdb_args: str = "--help",
+    timeout: int = 30,
+    quiet: bool = False,
+) -> tuple[int | None, str]:
+    """
+    Optionally run gdb with a temporary Python SIGILL helper script to capture crash PC and context.
+    Returns (fault_pc_or_none, formatted_gdb_output).
+    """
+    script_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+            tf.write(GDB_HELPER_SCRIPT)
+            script_path = tf.name
+
+        cmd = ["gdb", "-batch", "-x", script_path, "--args", binary_path]
+        if gdb_args.strip():
+            cmd.extend(gdb_args.strip().split())
+
+        if not quiet:
+            write_progress(f"\rRunning parameterized GDB SIGILL helper ({cmd[0]} -batch)...")
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        combined = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
+
+        fault_pc: int | None = None
+        for line in combined.splitlines():
+            if "[GDB_SIGILL] pc=" in line:
+                m = PC_HEX_RE.search(line.split("[GDB_SIGILL] pc=", 1)[1])
+                if m:
+                    fault_pc = int(m.group(1), 16)
+                    break
+
+        return fault_pc, combined
+    except subprocess.TimeoutExpired:
+        return None, f"GDB SIGILL helper timed out after {timeout}s."
+    except FileNotFoundError:
+        return None, "GDB binary not found in PATH; skipping SIGILL helper."
+    finally:
+        if script_path and os.path.exists(script_path):
+            try:
+                os.remove(script_path)
+            except OSError:
+                pass
+
+
 def disassemble_instructions(binary_path: str, quiet: bool = False) -> list[tuple[int, str]]:
     file_size = get_binary_size(binary_path)
     insns: list[tuple[int, str]] = []
@@ -70,7 +143,7 @@ def disassemble_instructions(binary_path: str, quiet: bool = False) -> list[tupl
     last_addr = 0
     line_counter = 0
     if not quiet:
-        write_progress(render_bar(0, file_size, "disassembling", f"insns: 0"))
+        write_progress(render_bar(0, file_size, "disassembling", "insns: 0"))
 
     assert proc.stdout is not None
     try:
@@ -129,14 +202,34 @@ def run_scan(
     threads: int = DEFAULT_THREADS,
     output_path: str | None = None,
     quiet: bool = False,
+    print_stdout: bool = False,
+    gdb_sigill: bool = False,
+    gdb_args: str = "--help",
+    gdb_timeout: int = 30,
 ) -> str:
     if not os.path.isfile(binary_path):
         raise FileNotFoundError(f"Binary not found: {binary_path}")
 
+    lines_out: list[str] = []
+    fault_pc: int | None = None
+
+    if gdb_sigill:
+        fault_pc, gdb_text = run_gdb_sigill_helper(
+            binary_path=binary_path,
+            gdb_args=gdb_args,
+            timeout=gdb_timeout,
+            quiet=quiet,
+        )
+        lines_out.append("=== Parameterized GDB SIGILL Helper ===")
+        if fault_pc is not None:
+            lines_out.append(f"Captured SIGILL fault PC: 0x{fault_pc:x}")
+        if gdb_text:
+            lines_out.append(gdb_text)
+        lines_out.append("")
+
     ifuncs = get_ifunc_symbols(binary_path)
     insns = disassemble_instructions(binary_path, quiet=quiet)
 
-    lines_out: list[str] = []
     if ifuncs:
         lines_out.append(f"Found {len(ifuncs)} IFUNC symbol(s):")
         for name, addr, size in ifuncs:
@@ -168,6 +261,23 @@ def run_scan(
         sys.stderr.flush()
 
     all_hits.sort(key=lambda item: item[0])
+
+    if fault_pc is not None and insns:
+        nearest_idx = min(range(len(insns)), key=lambda idx: abs(insns[idx][0] - fault_pc))
+        lo = max(0, nearest_idx - window)
+        hi = min(len(insns), nearest_idx + window + 1)
+        fault_simd = sorted(
+            {
+                m.group(0)
+                for _, neighbor_asm in insns[lo:hi]
+                for m in SIMD_RE.finditer(neighbor_asm)
+            }
+        )
+        lines_out.append(f"[FAULT NEIGHBORHOOD @ 0x{fault_pc:x}] nearest insn @ 0x{insns[nearest_idx][0]:x}")
+        if fault_simd:
+            lines_out.append(f"   nearby SIMD mnemonics (within +-{window} insns): {', '.join(fault_simd)}")
+        lines_out.append("")
+
     for _, addr, asm, nearby_simd in all_hits:
         lines_out.append(f"[GUARD @ 0x{addr:x}] {asm}")
         if nearby_simd:
@@ -182,8 +292,9 @@ def run_scan(
             os.makedirs(parent, exist_ok=True)
         with open(output_path, "w", encoding="utf-8") as f:
             f.write(report)
-
-    if not quiet or not output_path:
+        if print_stdout:
+            sys.stdout.write(report)
+    else:
         sys.stdout.write(report)
 
     return report
@@ -207,13 +318,34 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         dest="output_path",
         default=None,
-        help="Write scan report to a file",
+        help="Write scan report to a file (suppresses stdout unless --stdout is also passed)",
+    )
+    parser.add_argument(
+        "--stdout",
+        action="store_true",
+        help="Also print report to stdout when --output is specified",
     )
     parser.add_argument(
         "-q",
         "--quiet",
         action="store_true",
-        help="Suppress progress bar and stdout report when writing to --output",
+        help="Suppress progress bar and status messages on stderr",
+    )
+    parser.add_argument(
+        "--gdb-sigill",
+        action="store_true",
+        help="Run parameterized GDB helper to capture SIGILL fault PC and context before scanning",
+    )
+    parser.add_argument(
+        "--gdb-args",
+        default="--help",
+        help="Arguments passed to the target binary when --gdb-sigill is enabled (default: '--help')",
+    )
+    parser.add_argument(
+        "--gdb-timeout",
+        type=int,
+        default=30,
+        help="Timeout in seconds for the GDB SIGILL helper (default: 30)",
     )
     return parser
 
@@ -221,8 +353,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    if args.threads < 1 or args.window < 0:
-        sys.stderr.write("Error: --threads must be >= 1 and --window must be >= 0\n")
+    if args.threads < 1 or args.window < 0 or args.gdb_timeout < 1:
+        sys.stderr.write("Error: --threads >= 1, --window >= 0, and --gdb-timeout >= 1 are required\n")
         sys.exit(1)
     try:
         run_scan(
@@ -231,6 +363,10 @@ def main() -> None:
             threads=args.threads,
             output_path=args.output_path,
             quiet=args.quiet,
+            print_stdout=args.stdout,
+            gdb_sigill=args.gdb_sigill,
+            gdb_args=args.gdb_args,
+            gdb_timeout=args.gdb_timeout,
         )
     except Exception as exc:
         sys.stderr.write(f"Error: {exc}\n")
