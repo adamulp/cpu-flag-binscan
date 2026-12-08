@@ -15,6 +15,10 @@ SIMD_RE = re.compile(
 )
 BRANCH_TARGET_RE = re.compile(r"\b(j[a-z]+|call)\s+\*?(?:0x)?([0-9a-fA-F]+)")
 PC_HEX_RE = re.compile(r"\b0x([0-9a-fA-F]+)\b")
+BT_FRAME_RE = re.compile(r"^\s*#(\d+)\s+0x([0-9a-fA-F]+)\b")
+MAPPING_RE = re.compile(
+    r"^\s*0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+0x[0-9a-fA-F]+\s+0x[0-9a-fA-F]+\s+(\S+)(?:\s+(.*))?$"
+)
 
 DEFAULT_THREADS = min(4, os.cpu_count() or 1)
 _STDERR_LOCK = threading.Lock()
@@ -34,6 +38,10 @@ def on_stop(event):
             gdb.execute("bt 12", to_string=False)
         except gdb.error:
             pass
+        try:
+            gdb.execute("info proc mappings", to_string=False)
+        except gdb.error:
+            pass
         gdb.execute("quit")
 
 gdb.events.stop.connect(on_stop)
@@ -49,6 +57,68 @@ def parse_hex_addr(raw: str | None) -> int | None:
     if s.startswith("0x"):
         return int(s, 16)
     return int(s, 16)
+
+
+def detect_gdb_caller_confusion(gdb_text: str) -> list[str]:
+    """
+    Analyze GDB backtrace and optional memory mappings for suspicious/confusing frames
+    (e.g., null sentinel, unaligned addresses, or addresses outside executable mappings).
+    """
+    exec_ranges: list[tuple[int, int, str]] = []
+    for line in gdb_text.splitlines():
+        m_map = MAPPING_RE.match(line)
+        if m_map:
+            start_a = int(m_map.group(1), 16)
+            end_a = int(m_map.group(2), 16)
+            perms = m_map.group(3)
+            objfile = (m_map.group(4) or "").strip()
+            if "x" in perms:
+                exec_ranges.append((start_a, end_a, objfile))
+
+    def is_executable(addr: int) -> bool | None:
+        if not exec_ranges:
+            return None
+        return any(s <= addr < e for s, e, _ in exec_ranges)
+
+    frames: list[tuple[int, int]] = []
+    for line in gdb_text.splitlines():
+        m_bt = BT_FRAME_RE.match(line)
+        if m_bt:
+            frames.append((int(m_bt.group(1), 10), int(m_bt.group(2), 16)))
+
+    if not frames:
+        return []
+
+    findings: list[str] = ["=== GDB Caller Confusion Analysis ==="]
+    suspect_count = 0
+    for idx, addr in frames:
+        reasons: list[str] = []
+        if addr == 0:
+            reasons.append("null/sentinel address")
+        elif addr % 2 != 0:
+            reasons.append("odd/unaligned address (likely data/tagged value, not code)")
+        elif addr % 4 != 0:
+            reasons.append("non-4-byte-aligned address")
+
+        in_exec = is_executable(addr)
+        if addr != 0 and in_exec is False:
+            reasons.append("outside executable (r-xp) mappings")
+
+        if reasons:
+            suspect_count += 1
+            findings.append(f"  [SUSPECT frame #{idx} @ 0x{addr:x}] -> {', '.join(reasons)}")
+        else:
+            exec_note = " (in r-xp mapping)" if in_exec is True else ""
+            findings.append(f"  [OK      frame #{idx} @ 0x{addr:x}]{exec_note}")
+
+    if suspect_count > 0:
+        findings.append(
+            f"Summary: {suspect_count} of {len(frames)} backtrace frame(s) look suspect (likely missing frame pointer or heap/stack values)."
+        )
+    else:
+        findings.append(f"Summary: all {len(frames)} backtrace frame(s) appear valid.")
+    findings.append("")
+    return findings
 
 
 def render_bar(done: int, total: int, label: str, suffix: str = "", width: int = 30) -> str:
@@ -274,6 +344,7 @@ def run_scan(
     gdb_sigill: bool = False,
     gdb_args: str = "--help",
     gdb_timeout: int = 30,
+    detect_caller_confusion: bool = False,
     inspect_jumps: bool = False,
     jump_addr: int | None = None,
     jump_radius: int = 0x200,
@@ -283,6 +354,7 @@ def run_scan(
 
     lines_out: list[str] = []
     fault_pc: int | None = None
+    gdb_text = ""
 
     if gdb_sigill:
         fault_pc, gdb_text = run_gdb_sigill_helper(
@@ -297,6 +369,11 @@ def run_scan(
         if gdb_text:
             lines_out.append(gdb_text)
         lines_out.append("")
+
+    if (gdb_sigill or detect_caller_confusion) and gdb_text:
+        confusion_lines = detect_gdb_caller_confusion(gdb_text)
+        if confusion_lines:
+            lines_out.extend(confusion_lines)
 
     if inspect_jumps:
         target_jump_addr = jump_addr if jump_addr is not None else fault_pc
@@ -432,6 +509,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Timeout in seconds for the GDB SIGILL helper (default: 30)",
     )
     parser.add_argument(
+        "--detect-caller-confusion",
+        action="store_true",
+        help="Flag suspect backtrace frames in GDB output (null, unaligned, or outside executable mappings)",
+    )
+    parser.add_argument(
         "--inspect-jumps",
         action="store_true",
         help="Inspect branch/call targets around --jump-addr or captured SIGILL PC",
@@ -468,6 +550,7 @@ def main() -> None:
             gdb_sigill=args.gdb_sigill,
             gdb_args=args.gdb_args,
             gdb_timeout=args.gdb_timeout,
+            detect_caller_confusion=args.detect_caller_confusion,
             inspect_jumps=args.inspect_jumps,
             jump_addr=parsed_jump_addr,
             jump_radius=args.jump_radius,
