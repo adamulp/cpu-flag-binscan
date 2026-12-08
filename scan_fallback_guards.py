@@ -13,6 +13,7 @@ GUARD_RE = re.compile(r"\b(cpuid|xgetbv)\b")
 SIMD_RE = re.compile(
     r"\b(v[a-z0-9_]+|pshufb|pblendvb|pcmpgtq|pinsrq|pinsrd|pinsrb|pextrq|pextrd|pextrb|lzcnt|tzcnt|pdep|pext|adox|adcx)\b"
 )
+BRANCH_TARGET_RE = re.compile(r"\b(j[a-z]+|call)\s+\*?0x([0-9a-fA-F]+)")
 PC_HEX_RE = re.compile(r"\b0x([0-9a-fA-F]+)\b")
 
 DEFAULT_THREADS = min(4, os.cpu_count() or 1)
@@ -39,6 +40,15 @@ gdb.events.stop.connect(on_stop)
 gdb.execute("set pagination off")
 gdb.execute("run")
 """
+
+
+def parse_hex_addr(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    s = raw.strip().lower()
+    if s.startswith("0x"):
+        return int(s, 16)
+    return int(s, 16)
 
 
 def render_bar(done: int, total: int, label: str, suffix: str = "", width: int = 30) -> str:
@@ -129,6 +139,65 @@ def run_gdb_sigill_helper(
                 pass
 
 
+def inspect_jump_targets(
+    binary_path: str,
+    center_addr: int,
+    radius_bytes: int = 0x200,
+) -> list[str]:
+    """
+    Disassemble [center_addr - radius_bytes, center_addr + radius_bytes] with objdump
+    and report incoming jumps/calls into the neighborhood as well as outgoing branch targets.
+    """
+    start_addr = max(0, center_addr - radius_bytes)
+    stop_addr = center_addr + radius_bytes
+    proc = subprocess.run(
+        [
+            "objdump",
+            "-d",
+            f"--start-address=0x{start_addr:x}",
+            f"--stop-address=0x{stop_addr:x}",
+            binary_path,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    insns: list[tuple[int, str]] = []
+    for line in proc.stdout.splitlines():
+        m = INSN_RE.match(line)
+        if m:
+            insns.append((int(m.group(1), 16), m.group(2).strip()))
+
+    out_lines: list[str] = [
+        f"=== Jump Target Inspection Around 0x{center_addr:x} (range 0x{start_addr:x}..0x{stop_addr:x}) ==="
+    ]
+    if not insns:
+        out_lines.append("No instructions disassembled in range.")
+        return out_lines
+
+    incoming: list[str] = []
+    outgoing: list[str] = []
+    for src_addr, asm in insns:
+        m_br = BRANCH_TARGET_RE.search(asm)
+        if not m_br:
+            continue
+        op = m_br.group(1)
+        dst_addr = int(m_br.group(2), 16)
+        entry = f"  0x{src_addr:x}: {asm} -> target 0x{dst_addr:x}"
+        if start_addr <= dst_addr <= stop_addr:
+            incoming.append(entry)
+        else:
+            outgoing.append(entry)
+
+    out_lines.append(f"Branches/calls targeting within window ({len(incoming)}):")
+    out_lines.extend(incoming if incoming else ["  (none)"])
+    out_lines.append(f"Branches/calls targeting outside window ({len(outgoing)}):")
+    out_lines.extend(outgoing if outgoing else ["  (none)"])
+    out_lines.append("")
+    return out_lines
+
+
 def disassemble_instructions(binary_path: str, quiet: bool = False) -> list[tuple[int, str]]:
     file_size = get_binary_size(binary_path)
     insns: list[tuple[int, str]] = []
@@ -206,6 +275,9 @@ def run_scan(
     gdb_sigill: bool = False,
     gdb_args: str = "--help",
     gdb_timeout: int = 30,
+    inspect_jumps: bool = False,
+    jump_addr: int | None = None,
+    jump_radius: int = 0x200,
 ) -> str:
     if not os.path.isfile(binary_path):
         raise FileNotFoundError(f"Binary not found: {binary_path}")
@@ -226,6 +298,19 @@ def run_scan(
         if gdb_text:
             lines_out.append(gdb_text)
         lines_out.append("")
+
+    if inspect_jumps:
+        target_jump_addr = jump_addr if jump_addr is not None else fault_pc
+        if target_jump_addr is not None:
+            lines_out.extend(
+                inspect_jump_targets(
+                    binary_path=binary_path,
+                    center_addr=target_jump_addr,
+                    radius_bytes=jump_radius,
+                )
+            )
+        elif not quiet:
+            write_progress("\r--inspect-jumps requested without --jump-addr or captured SIGILL PC; skipping.\n")
 
     ifuncs = get_ifunc_symbols(binary_path)
     insns = disassemble_instructions(binary_path, quiet=quiet)
@@ -339,7 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--gdb-args",
         default="--help",
-        help="Arguments passed to the target binary when --gdb-sigill is enabled (default: '--help')",
+        help="Arguments passed to the target binary when --gdb-sigill is enabled (use --gdb-args=--help)",
     )
     parser.add_argument(
         "--gdb-timeout",
@@ -347,16 +432,33 @@ def build_parser() -> argparse.ArgumentParser:
         default=30,
         help="Timeout in seconds for the GDB SIGILL helper (default: 30)",
     )
+    parser.add_argument(
+        "--inspect-jumps",
+        action="store_true",
+        help="Inspect branch/call targets around --jump-addr or captured SIGILL PC",
+    )
+    parser.add_argument(
+        "--jump-addr",
+        default=None,
+        help="Hex address center for jump-target inspection (e.g. 0x1a463e8)",
+    )
+    parser.add_argument(
+        "--jump-radius",
+        type=lambda v: int(v, 0),
+        default=0x200,
+        help="Byte radius around jump target address to inspect (default: 0x200)",
+    )
     return parser
 
 
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    if args.threads < 1 or args.window < 0 or args.gdb_timeout < 1:
-        sys.stderr.write("Error: --threads >= 1, --window >= 0, and --gdb-timeout >= 1 are required\n")
+    if args.threads < 1 or args.window < 0 or args.gdb_timeout < 1 or args.jump_radius < 0:
+        sys.stderr.write("Error: --threads >= 1, --window >= 0, --gdb-timeout >= 1, and --jump-radius >= 0 are required\n")
         sys.exit(1)
     try:
+        parsed_jump_addr = parse_hex_addr(args.jump_addr)
         run_scan(
             binary_path=args.binary,
             window=args.window,
@@ -367,6 +469,9 @@ def main() -> None:
             gdb_sigill=args.gdb_sigill,
             gdb_args=args.gdb_args,
             gdb_timeout=args.gdb_timeout,
+            inspect_jumps=args.inspect_jumps,
+            jump_addr=parsed_jump_addr,
+            jump_radius=args.jump_radius,
         )
     except Exception as exc:
         sys.stderr.write(f"Error: {exc}\n")
