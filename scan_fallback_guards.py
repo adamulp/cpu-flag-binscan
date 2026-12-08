@@ -13,7 +13,7 @@ GUARD_RE = re.compile(r"\b(cpuid|xgetbv)\b")
 SIMD_RE = re.compile(
     r"\b(v[a-z0-9_]+|pshufb|pblendvb|pcmpgtq|pinsrq|pinsrd|pinsrb|pextrq|pextrd|pextrb|lzcnt|tzcnt|pdep|pext|adox|adcx)\b"
 )
-BRANCH_TARGET_RE = re.compile(r"\b(j[a-z]+|call)\s+\*?0x([0-9a-fA-F]+)")
+BRANCH_TARGET_RE = re.compile(r"\b(j[a-z]+|call)\s+\*?(?:0x)?([0-9a-fA-F]+)")
 PC_HEX_RE = re.compile(r"\b0x([0-9a-fA-F]+)\b")
 
 DEFAULT_THREADS = min(4, os.cpu_count() or 1)
@@ -182,7 +182,6 @@ def inspect_jump_targets(
         m_br = BRANCH_TARGET_RE.search(asm)
         if not m_br:
             continue
-        op = m_br.group(1)
         dst_addr = int(m_br.group(2), 16)
         entry = f"  0x{src_addr:x}: {asm} -> target 0x{dst_addr:x}"
         if start_addr <= dst_addr <= stop_addr:
