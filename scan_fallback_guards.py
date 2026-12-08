@@ -118,6 +118,15 @@ gdb.execute("run")
 """
 
 
+def require_existing_file(path: str | None, flag_name: str) -> str | None:
+    """Validate that a user-supplied file path exists and is a regular file."""
+    if path is None:
+        return None
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"{flag_name} file not found: {path}")
+    return path
+
+
 def sanitize_paths(text: str, base_dir: str | None = None) -> str:
     """
     Replace paths under the current working directory (or base_dir) with relative paths,
@@ -198,9 +207,10 @@ def parse_exec_ranges(gdb_text: str) -> list[tuple[int, int, str]]:
 
 
 def load_bundle_tags(path: str | None) -> list[dict[str, object]]:
-    if not path or not os.path.isfile(path):
+    checked = require_existing_file(path, "--bundle-tags-json")
+    if not checked:
         return DEFAULT_BUNDLE_TAGS
-    with open(path, encoding="utf-8") as f:
+    with open(checked, encoding="utf-8") as f:
         data = json.load(f)
     if isinstance(data, dict) and isinstance(data.get("bundles"), list):
         return [item for item in data["bundles"] if isinstance(item, dict)]
@@ -241,9 +251,10 @@ def detect_bundle_type(binary_path: str, section_names: list[str], bundle_tags_p
 
 
 def load_isa_mnemonics(path: str | None, arch: str = "x86_64") -> dict[str, tuple[bool, list[re.Pattern[str]]]]:
+    checked = require_existing_file(path, "--isa-mnemonics")
     raw_map: dict[str, dict[str, object]] = DEFAULT_ISA_MNEMONICS
-    if path and os.path.isfile(path):
-        with open(path, encoding="utf-8") as f:
+    if checked:
+        with open(checked, encoding="utf-8") as f:
             data = json.load(f)
         arch_block = data.get(arch) if isinstance(data, dict) else None
         if isinstance(arch_block, dict):
@@ -263,18 +274,20 @@ def load_isa_mnemonics(path: str | None, arch: str = "x86_64") -> dict[str, tupl
 
 
 def load_baseline_flags(path: str | None) -> set[str]:
-    if not path or not os.path.isfile(path):
+    checked = require_existing_file(path, "--baseline-json")
+    if not checked:
         return set()
-    with open(path, encoding="utf-8") as f:
+    with open(checked, encoding="utf-8") as f:
         data = json.load(f)
     flags = data.get("flags", []) if isinstance(data, dict) else []
     return {str(fl).strip() for fl in flags if str(fl).strip()}
 
 
 def load_excluded_flags(path: str | None) -> set[str]:
-    if not path or not os.path.isfile(path):
+    checked = require_existing_file(path, "--exclude-json")
+    if not checked:
         return set()
-    with open(path, encoding="utf-8") as f:
+    with open(checked, encoding="utf-8") as f:
         data = json.load(f)
     if not isinstance(data, dict):
         return set()
@@ -800,8 +813,11 @@ def run_scan(
     exclude_path: str | None = None,
     bundle_tags_path: str | None = None,
 ) -> str:
-    if not os.path.isfile(binary_path):
-        raise FileNotFoundError(f"Binary not found: {binary_path}")
+    require_existing_file(binary_path, "binary")
+    require_existing_file(isa_mnemonics_path, "--isa-mnemonics")
+    require_existing_file(baseline_path, "--baseline-json")
+    require_existing_file(exclude_path, "--exclude-json")
+    require_existing_file(bundle_tags_path, "--bundle-tags-json")
 
     lines_out: list[str] = []
     fault_pc: int | None = None
@@ -1038,6 +1054,12 @@ def main() -> None:
         sys.stderr.write("Error: --threads >= 1, --window >= 0, --gdb-timeout >= 1, and --jump-radius >= 0 are required\n")
         sys.exit(1)
     try:
+        require_existing_file(args.binary, "binary")
+        require_existing_file(args.isa_mnemonics, "--isa-mnemonics")
+        require_existing_file(args.baseline_json, "--baseline-json")
+        require_existing_file(args.exclude_json, "--exclude-json")
+        require_existing_file(args.bundle_tags_json, "--bundle-tags-json")
+
         parsed_jump_addr = parse_hex_addr(args.jump_addr)
         run_scan(
             binary_path=args.binary,
