@@ -19,6 +19,8 @@ BT_FRAME_RE = re.compile(r"^\s*#(\d+)\s+0x([0-9a-fA-F]+)\b")
 MAPPING_RE = re.compile(
     r"^\s*0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+0x[0-9a-fA-F]+\s+0x[0-9a-fA-F]+\s+(\S+)(?:\s+(.*))?$"
 )
+STACK_LINE_RE = re.compile(r"^\s*0x([0-9a-fA-F]+):\s+(.*)$")
+REG_PTR_RE = re.compile(r"^\s*(rip|rsp|rbp)\s+0x([0-9a-fA-F]+)\b")
 
 DEFAULT_THREADS = min(4, os.cpu_count() or 1)
 _STDERR_LOCK = threading.Lock()
@@ -31,11 +33,21 @@ def on_stop(event):
         pc = frame.pc()
         print(f"[GDB_SIGILL] pc=0x{pc:x}")
         try:
+            for reg in ("rip", "rsp", "rbp"):
+                val = frame.read_register(reg)
+                print(f"[GDB_REG] {reg} 0x{int(val) & 0xffffffffffffffff:x}")
+        except Exception:
+            pass
+        try:
             gdb.execute("x/12i $pc-24", to_string=False)
         except gdb.error:
             pass
         try:
             gdb.execute("bt 12", to_string=False)
+        except gdb.error:
+            pass
+        try:
+            gdb.execute("x/48gx $rsp", to_string=False)
         except gdb.error:
             pass
         try:
@@ -115,11 +127,7 @@ def parse_hex_addr(raw: str | None) -> int | None:
     return int(s, 16)
 
 
-def detect_gdb_caller_confusion(gdb_text: str) -> list[str]:
-    """
-    Analyze GDB backtrace and optional memory mappings for suspicious/confusing frames
-    (e.g., null sentinel, unaligned addresses, or addresses outside executable mappings).
-    """
+def parse_exec_ranges(gdb_text: str) -> list[tuple[int, int, str]]:
     exec_ranges: list[tuple[int, int, str]] = []
     for line in gdb_text.splitlines():
         m_map = MAPPING_RE.match(line)
@@ -130,6 +138,16 @@ def detect_gdb_caller_confusion(gdb_text: str) -> list[str]:
             objfile = (m_map.group(4) or "").strip()
             if "x" in perms:
                 exec_ranges.append((start_a, end_a, objfile))
+    return exec_ranges
+
+
+def detect_gdb_caller_confusion(gdb_text: str) -> tuple[list[str], list[tuple[int, int]]]:
+    """
+    Analyze GDB backtrace and optional memory mappings for suspicious/confusing frames
+    (e.g., null sentinel, unaligned addresses, or addresses outside executable mappings).
+    Returns (report_lines, parsed_frames).
+    """
+    exec_ranges = parse_exec_ranges(gdb_text)
 
     def is_executable(addr: int) -> bool | None:
         if not exec_ranges:
@@ -143,7 +161,7 @@ def detect_gdb_caller_confusion(gdb_text: str) -> list[str]:
             frames.append((int(m_bt.group(1), 10), int(m_bt.group(2), 16)))
 
     if not frames:
-        return []
+        return [], []
 
     findings: list[str] = ["=== GDB Caller Confusion Analysis ==="]
     suspect_count = 0
@@ -174,7 +192,132 @@ def detect_gdb_caller_confusion(gdb_text: str) -> list[str]:
     else:
         findings.append(f"Summary: all {len(frames)} backtrace frame(s) appear valid.")
     findings.append("")
-    return findings
+    return findings, frames
+
+
+def disassemble_window_brief(
+    binary_path: str,
+    start_addr: int,
+    stop_addr: int,
+) -> list[tuple[int, str]]:
+    proc = subprocess.run(
+        [
+            "objdump",
+            "-d",
+            f"--start-address=0x{max(0, start_addr):x}",
+            f"--stop-address=0x{max(0, stop_addr):x}",
+            binary_path,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    insns: list[tuple[int, str]] = []
+    for line in proc.stdout.splitlines():
+        m = INSN_RE.match(line)
+        if m:
+            insns.append((int(m.group(1), 16), m.group(2).strip()))
+    return insns
+
+
+def recover_probable_callers(
+    gdb_text: str,
+    frames: list[tuple[int, int]],
+    binary_path: str | None = None,
+    fault_pc: int | None = None,
+) -> list[str]:
+    """
+    When probable false-positive frames are detected in GDB backtrace, inspect stack memory dumps
+    for candidate return addresses inside executable (r-xp) ranges and show preceding call/branch context.
+    """
+    suspect_frames = [
+        (idx, addr)
+        for idx, addr in frames
+        if addr == 0 or addr % 4 != 0 or addr > 0x700000000000 or (0x6000000 <= addr <= 0x20000000)
+    ]
+    if not suspect_frames:
+        return []
+
+    exec_ranges = parse_exec_ranges(gdb_text)
+    regs: dict[str, int] = {}
+    stack_words: list[tuple[int, int]] = []
+
+    for line in gdb_text.splitlines():
+        m_reg = REG_PTR_RE.match(line)
+        if m_reg:
+            regs[m_reg.group(1).lower()] = int(m_reg.group(2), 16)
+            continue
+
+        m_stk = STACK_LINE_RE.match(line)
+        if m_stk:
+            base_qword_addr = int(m_stk.group(1), 16)
+            # Filter out memory mapping lines (which start with 0xADDR 0xEND ...)
+            tokens = m_stk.group(2).split()
+            qwords: list[int] = []
+            for tok in tokens:
+                if tok.startswith("0x") or tok.startswith("<"):
+                    if tok.startswith("0x"):
+                        try:
+                            qwords.append(int(tok, 16))
+                        except ValueError:
+                            break
+                else:
+                    break
+            if len(qwords) in (1, 2, 4):
+                for offset_idx, qw in enumerate(qwords):
+                    stack_words.append((base_qword_addr + offset_idx * 8, qw))
+
+    def in_exec_mapping(val: int) -> tuple[bool, str]:
+        if exec_ranges:
+            for s, e, obj in exec_ranges:
+                if s <= val < e:
+                    return True, obj or "r-xp"
+            return False, ""
+        # Fallback heuristic when no mappings are present: typical non-PIE/low-PIE x86_64 code range
+        if 0x400000 <= val < 0x10000000:
+            return True, "heuristic-code"
+        return False, ""
+
+    candidates: list[tuple[int, int, str]] = []
+    seen_vals: set[int] = set()
+    for stack_slot_addr, word_val in stack_words:
+        if word_val in seen_vals or word_val == 0:
+            continue
+        if fault_pc is not None and word_val == fault_pc:
+            continue
+        ok, obj = in_exec_mapping(word_val)
+        if ok:
+            seen_vals.add(word_val)
+            candidates.append((stack_slot_addr, word_val, obj))
+
+    lines: list[str] = ["=== Probable Caller Recovery (Post-Confusion Heuristic) ==="]
+    if regs:
+        reg_summary = ", ".join(f"{k}=0x{v:x}" for k, v in sorted(regs.items()))
+        lines.append(f"  Captured registers: {reg_summary}")
+
+    if not candidates:
+        lines.append(
+            "  No executable-range return-address candidates found in stack dump (include 'x/48gx $rsp' and 'info proc mappings' in GDB output for richer recovery)."
+        )
+        lines.append("")
+        return lines
+
+    lines.append(f"  Found {len(candidates)} candidate executable return/code address(es) on stack:")
+    for slot_addr, ret_addr, obj in candidates[:10]:
+        note = f" [{obj}]" if obj else ""
+        lines.append(f"    - stack[0x{slot_addr:x}] -> 0x{ret_addr:x}{note}")
+        if binary_path and os.path.isfile(binary_path):
+            nearby = disassemble_window_brief(binary_path, ret_addr - 0x24, ret_addr + 0x8)
+            call_like = [(a, asm) for a, asm in nearby if BRANCH_TARGET_RE.search(asm) and a <= ret_addr]
+            if call_like:
+                last_a, last_asm = call_like[-1]
+                lines.append(f"        preceding branch/call: 0x{last_a:x}: {last_asm}")
+            elif nearby:
+                prev_a, prev_asm = nearby[-1]
+                lines.append(f"        nearest prior insn:    0x{prev_a:x}: {prev_asm}")
+
+    lines.append("")
+    return lines
 
 
 def render_bar(done: int, total: int, label: str, suffix: str = "", width: int = 30) -> str:
@@ -268,24 +411,7 @@ def inspect_jump_targets(
 ) -> list[str]:
     start_addr = max(0, center_addr - radius_bytes)
     stop_addr = center_addr + radius_bytes
-    proc = subprocess.run(
-        [
-            "objdump",
-            "-d",
-            f"--start-address=0x{start_addr:x}",
-            f"--stop-address=0x{stop_addr:x}",
-            binary_path,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    insns: list[tuple[int, str]] = []
-    for line in proc.stdout.splitlines():
-        m = INSN_RE.match(line)
-        if m:
-            insns.append((int(m.group(1), 16), m.group(2).strip()))
+    insns = disassemble_window_brief(binary_path, start_addr, stop_addr)
 
     out_lines: list[str] = [
         f"=== Jump Target Inspection Around 0x{center_addr:x} (range 0x{start_addr:x}..0x{stop_addr:x}) ==="
@@ -381,6 +507,19 @@ def scan_slice(
     return hits
 
 
+def _write_or_print_report(report: str, output_path: str | None, print_stdout: bool) -> None:
+    if output_path:
+        parent = os.path.dirname(os.path.abspath(output_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.write(report)
+        if print_stdout:
+            sys.stdout.write(report)
+    else:
+        sys.stdout.write(report)
+
+
 def run_scan(
     binary_path: str,
     window: int = 24,
@@ -396,6 +535,7 @@ def run_scan(
     jump_addr: int | None = None,
     jump_radius: int = 0x200,
     sanitize: bool = True,
+    skip_full_scan: bool = False,
 ) -> str:
     if not os.path.isfile(binary_path):
         raise FileNotFoundError(f"Binary not found: {binary_path}")
@@ -419,9 +559,17 @@ def run_scan(
         lines_out.append("")
 
     if (gdb_sigill or detect_caller_confusion) and gdb_text:
-        confusion_lines = detect_gdb_caller_confusion(gdb_text)
+        confusion_lines, parsed_frames = detect_gdb_caller_confusion(gdb_text)
         if confusion_lines:
             lines_out.extend(confusion_lines)
+            lines_out.extend(
+                recover_probable_callers(
+                    gdb_text=gdb_text,
+                    frames=parsed_frames,
+                    binary_path=binary_path,
+                    fault_pc=fault_pc,
+                )
+            )
 
     if inspect_jumps:
         target_jump_addr = jump_addr if jump_addr is not None else fault_pc
@@ -435,6 +583,14 @@ def run_scan(
             )
         elif not quiet:
             write_progress("\r--inspect-jumps requested without --jump-addr or captured SIGILL PC; skipping.\n")
+
+    if skip_full_scan:
+        lines_out.append("Skipped full binary disassembly and cpuid/xgetbv guard scan (--skip-full-scan).")
+        report = "\n".join(lines_out) + "\n"
+        if sanitize:
+            report = sanitize_paths(report)
+        _write_or_print_report(report, output_path, print_stdout)
+        return report
 
     ifuncs = get_ifunc_symbols(binary_path)
     insns = disassemble_instructions(binary_path, quiet=quiet)
@@ -497,17 +653,7 @@ def run_scan(
     if sanitize:
         report = sanitize_paths(report)
 
-    if output_path:
-        parent = os.path.dirname(os.path.abspath(output_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(report)
-        if print_stdout:
-            sys.stdout.write(report)
-    else:
-        sys.stdout.write(report)
-
+    _write_or_print_report(report, output_path, print_stdout)
     return report
 
 
@@ -584,6 +730,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep full paths instead of converting working-directory paths to relative paths and masking home directories",
     )
+    parser.add_argument(
+        "--skip-full-scan",
+        action="store_true",
+        help="Skip full binary disassembly, IFUNC lookup, and cpuid/xgetbv guard scanning after GDB/jump steps",
+    )
     return parser
 
 
@@ -610,6 +761,7 @@ def main() -> None:
             jump_addr=parsed_jump_addr,
             jump_radius=args.jump_radius,
             sanitize=not args.no_sanitize,
+            skip_full_scan=args.skip_full_scan,
         )
     except Exception as exc:
         sys.stderr.write(f"Error: {exc}\n")
