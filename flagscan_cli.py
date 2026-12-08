@@ -70,9 +70,48 @@ def detect_host_cpu() -> tuple[str, set[str]]:
     return arch, flags
 
 
+def export_arch_file(export_path: str, arch_override: str | None = None) -> tuple[str, list[str]]:
+    """Export compact architecture and sorted CPU flags to a JSON file without scanning binaries."""
+    detected_arch, supported_flags = detect_host_cpu()
+    arch = normalize_arch(arch_override) if arch_override else detected_arch
+    sorted_flags = sorted(supported_flags)
+
+    parent = os.path.dirname(os.path.abspath(export_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    payload = {
+        "arch": arch,
+        "flags": sorted_flags,
+    }
+    with open(export_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+
+    return arch, sorted_flags
+
+
+def load_arch_file(arch_file: str) -> tuple[str | None, set[str]]:
+    """Load architecture and supported flags from a previously exported arch JSON file."""
+    if not os.path.isfile(arch_file):
+        raise FileNotFoundError(f"Architecture file not found: {arch_file}")
+
+    with open(arch_file, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    if not isinstance(data, dict) or not isinstance(data.get("flags"), list):
+        raise ValueError(f"Invalid architecture file format in {arch_file}: expected object with 'flags' list")
+
+    raw_arch = data.get("arch")
+    arch = normalize_arch(raw_arch) if isinstance(raw_arch, str) and raw_arch.strip() else None
+    flags = {str(tok).strip().lower() for tok in data["flags"] if str(tok).strip()}
+    return arch, flags
+
+
 def load_isa_entries(
     isa_file: str,
     arch_override: str | None = None,
+    arch_file: str | None = None,
     include_fallbacks: bool = False,
     extra_ignore_flags: set[str] | None = None,
 ) -> tuple[str, dict[str, re.Pattern[str]], list[str], list[str]]:
@@ -89,7 +128,12 @@ def load_isa_entries(
     with open(isa_file, "r", encoding="utf-8") as f:
         isa_db = json.load(f)
 
-    detected_arch, supported_flags = detect_host_cpu()
+    if arch_file:
+        file_arch, supported_flags = load_arch_file(arch_file)
+        detected_arch = file_arch or normalize_arch(os.uname().machine)
+    else:
+        detected_arch, supported_flags = detect_host_cpu()
+
     arch = normalize_arch(arch_override) if arch_override else detected_arch
 
     if arch not in isa_db or not isinstance(isa_db[arch], dict):
@@ -427,7 +471,6 @@ def extract_flags_from_log(
                         found_flags.add(flag)
                 continue
 
-            # Fallback for older logs without [flags=...]
             m_addr = ADDR_LINE_RE.search(line)
             insn_text = m_addr.group(3) if m_addr else line
             for flag, pat in flag_patterns.items():
@@ -557,6 +600,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override detected platform architecture (e.g. x86_64, aarch64)",
     )
     parser.add_argument(
+        "--arch-file",
+        dest="arch_file",
+        default=None,
+        help="Load architecture and supported CPU flags from a JSON arch file instead of querying host CPU",
+    )
+    parser.add_argument(
+        "--export-arch",
+        dest="export_arch",
+        default=None,
+        help="Export local architecture and supported CPU flags to a JSON file and exit without scanning binaries",
+    )
+    parser.add_argument(
         "--include-fallbacks",
         action="store_true",
         help="Also scan instruction sets marked with runtime_fallback=true in the ISA dictionary",
@@ -597,11 +652,21 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
 
+    if args.export_arch:
+        try:
+            arch, flags = export_arch_file(args.export_arch, arch_override=args.arch)
+        except Exception as exc:
+            sys.stderr.write(f"Error exporting architecture file: {exc}\n")
+            sys.exit(1)
+        print(f"Exported architecture '{arch}' ({len(flags)} flags) to {args.export_arch}")
+        return
+
     extra_ignore = {tok.strip() for tok in args.ignore_flags.split(",") if tok.strip()}
     try:
         arch, flag_patterns, missing_flags, skipped_fallbacks = load_isa_entries(
             isa_file=args.isa_file,
             arch_override=args.arch,
+            arch_file=args.arch_file,
             include_fallbacks=args.include_fallbacks,
             extra_ignore_flags=extra_ignore,
         )
