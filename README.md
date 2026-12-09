@@ -1,6 +1,6 @@
 # cpu-flag-binscan
 
-cpu-flag-binscan is a Linux command-line toolkit for finding CPU instruction-set requirements in x86-64 ELF binaries. It detects instructions outside a selected CPU baseline and helps diagnose SIGILL failures in executables, shared objects, native Node.js addons, and standalone bundles.
+Debugging output and disassembly can be difficult to read. cpu-flag-binscan is a Linux command-line toolkit for finding CPU instruction-set requirements in x86-64 ELF binaries. It detects instructions outside a selected CPU baseline and helps diagnose SIGILL failures in executables, shared objects, native Node.js addons, and standalone bundles.
 
 The toolkit has two complementary scanners:
 
