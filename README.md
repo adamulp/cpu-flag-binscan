@@ -37,7 +37,7 @@ Scan one ELF binary against the instructions missing from the current host CPU:
 python3 flagscan_cli.py --binary ./path/to/application --log-file ./application.log
 ```
 
-Recursively scan executable ELF files, shared objects, and `.node` modules:
+Recursively scan executable ELF files, shared objects, and `.node` modules (substitute --workers 4 with the number of cores to dedicate):
 
 ```bash
 python3 flagscan_cli.py \
