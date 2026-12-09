@@ -9,6 +9,9 @@ The toolkit has two complementary scanners:
 
 This is a static-analysis aid, not a proof that a binary is compatible. Runtime dispatch, indirect control flow, and custom builds can require further validation.
 
+# Definitions
+**Instruction Set Architecture** will usually just be referred to as **ISA** in the docs.
+
 ## Requirements
 
 - Linux on x86-64
@@ -51,10 +54,10 @@ python3 flagscan_cli.py \
 Directory mode creates:
 
 - `<out-dir>/<binary-name>_cpu_scan.txt` for the per-binary status
-- `<log-dir>/<binary-name>.log` for matched disassembly lines
+- `<log-dir>/<binary-name>.log` for matched dssembly lines
 - `<global-log>` for a deduplicated summary of incompatible instruction-set names
 
-## ISA baselines
+##  baselines
 
 The default `isa_mnemonics.json` contains x86-64 mappings for SSSE3, SSE4.1, SSE4.2, POPCNT, ABM/LZCNT, BMI1, BMI2, ADX, AVX, AVX2, FMA, and AVX512F. `runtime_fallback=true` entries are skipped unless `--include-fallbacks` is supplied.
 
